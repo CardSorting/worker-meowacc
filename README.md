@@ -87,19 +87,31 @@ gcloud run deploy meowacc-uploader \
   --set-env-vars B2_BUCKET_ID=your_bucket_id \
   --set-env-vars B2_BUCKET=meowacc-archive \
   --set-env-vars REDACTED_SECREThttps://your-bucket-url.s3.backblazeb2.com \
-  --set-env-vars ALLOWED_ORIGINS=https://yourdomain.com \
+  --set-env-vars ALLOWED_ORIGINS=https://meowacc.com,https://www.meowacc.com \
   --memory 512Mi \
   --cpu 1 \
   --timeout 60s \
   --max-instances 10
 ```
 
-### 3. Set up Custom Domain (Optional)
+### 3. Set up Custom Domain
 
-To use `https://api.meowacc.com/v1/archive`:
+To use `https://api.meowacc.com/v1/archive`, follow the detailed instructions in [DEPLOYMENT.md](DEPLOYMENT.md).
 
-1. Map your domain to Cloud Run service
-2. Update the service URL in your frontend code
+Quick steps:
+```bash
+# Map the custom domain
+gcloud run domain-mappings create \
+  --service=meowacc-uploader \
+  --domain=api.meowacc.com \
+  --region=us-central1 \
+  --platform=managed
+
+# Get DNS records to configure
+gcloud run domain-mappings describe api.meowacc.com --region=us-central1
+```
+
+Then configure the DNS records shown in your DNS provider. See [DEPLOYMENT.md](DEPLOYMENT.md) for complete instructions.
 
 ## API Endpoints
 

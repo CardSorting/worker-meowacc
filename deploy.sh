@@ -8,6 +8,7 @@ set -e
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
 echo -e "${GREEN}🚀 Deploying Meowacc Backblaze Uploader to Cloud Run${NC}"
@@ -90,5 +91,18 @@ eval $DEPLOY_CMD
 
 echo -e "${GREEN}✅ Deployment complete!${NC}"
 echo -e "${GREEN}🌐 Service URL:${NC}"
-gcloud run services describe $SERVICE_NAME --region $REGION --format 'value(status.url)'
+SERVICE_URL=$(gcloud run services describe $SERVICE_NAME --region $REGION --format 'value(status.url)')
+echo $SERVICE_URL
+
+echo ""
+echo -e "${YELLOW}📋 Next Steps:${NC}"
+echo -e "To set up custom domain mapping for api.meowacc.com, run:"
+echo -e "  ${GREEN}./setup-domain.sh${NC}"
+echo ""
+echo -e "Or manually:"
+echo -e "  ${BLUE}gcloud run domain-mappings create \\${NC}"
+echo -e "    ${BLUE}--service=$SERVICE_NAME \\${NC}"
+echo -e "    ${BLUE}--domain=api.meowacc.com \\${NC}"
+echo -e "    ${BLUE}--region=$REGION \\${NC}"
+echo -e "    ${BLUE}--platform=managed${NC}"
 

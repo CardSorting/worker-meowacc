@@ -37,7 +37,7 @@ B2_BUCKET=meowacc-archive            # Optional, bucket name
 B2_ENDPOINT=<your_endpoint>          # Optional, auto-detected
 B2_REGION=<your_region>              # Optional
 REDACTED_SECRET<public_url_base>      # Optional, for public file URLs
-ALLOWED_ORIGINS=https://yourdomain.com
+ALLOWED_ORIGINS=https://meowacc.com,https://www.meowacc.com
 ```
 
 ### 4. Find Your Bucket ID and Configuration
@@ -89,7 +89,7 @@ export B2_APP_KEY=your-key
 export B2_BUCKET_ID=your-bucket-id
 export B2_BUCKET=meowacc-archive
 export REDACTED_SECREThttps://your-bucket-url.s3.backblazeb2.com
-export ALLOWED_ORIGINS=https://yourdomain.com
+export ALLOWED_ORIGINS=https://meowacc.com,https://www.meowacc.com
 
 ./deploy.sh
 ```
@@ -107,7 +107,7 @@ gcloud run deploy meowacc-uploader \
   --set-env-vars B2_BUCKET_ID=your_bucket_id \
   --set-env-vars B2_BUCKET=meowacc-archive \
   --set-env-vars REDACTED_SECREThttps://your-bucket-url.s3.backblazeb2.com \
-  --set-env-vars ALLOWED_ORIGINS=https://yourdomain.com
+  --set-env-vars ALLOWED_ORIGINS=https://meowacc.com,https://www.meowacc.com
 ```
 
 ### Option 3: Using Cloud Build (CI/CD)
