@@ -1,17 +1,23 @@
-# Use the official Node.js runtime as base image
-FROM node:18-slim
+# Multi-stage build for optimized production image
+# Stage 1: Build stage
+FROM node:18-slim AS builder
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    make \
+    g++ \
+    && rm -rf /var/lib/apt/lists/*
 
 # Set working directory
 WORKDIR /app
 
 # Copy package files
 COPY package*.json ./
-
-# Install dependencies
-RUN npm ci --only=production
-
-# Copy TypeScript config
 COPY tsconfig.json ./
+
+# Install all dependencies (including dev dependencies for build)
+RUN npm ci
 
 # Copy source code
 COPY src ./src
@@ -19,12 +25,40 @@ COPY src ./src
 # Build TypeScript
 RUN npm run build
 
+# Stage 2: Production stage
+FROM node:18-slim AS production
+
+# Create non-root user for security (Cloud Run best practice)
+RUN groupadd -r nodejs && useradd -r -g nodejs nodejs
+
+# Set working directory
+WORKDIR /app
+
+# Copy package files
+COPY package*.json ./
+
+# Install only production dependencies
+RUN npm ci --only=production && npm cache clean --force
+
+# Copy built application from builder stage
+COPY --from=builder /app/dist ./dist
+
+# Change ownership to non-root user
+RUN chown -R nodejs:nodejs /app
+
+# Switch to non-root user
+USER nodejs
+
 # Expose port (Cloud Run will set PORT env var)
 EXPOSE 8080
 
 # Set environment to production
 ENV NODE_ENV=production
 
+# Health check (optional, Cloud Run has its own)
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD node -e "require('http').get('http://localhost:8080/health', (r) => {process.exit(r.statusCode === 200 ? 0 : 1)})"
+
 # Run the compiled application
-CMD ["npm", "start"]
+CMD ["node", "dist/index.js"]
 

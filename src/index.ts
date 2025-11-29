@@ -3,36 +3,220 @@
  * 
  * This service accepts multipart/form-data uploads and securely
  * handles the Backblaze B2 API interactions on the server side.
+ * 
+ * Implements industry best practices for Cloud Run:
+ * - Structured logging with severity levels
+ * - Graceful shutdown handling
+ * - Security headers
+ * - Request ID tracking
+ * - Separate health check endpoints
+ * - Comprehensive error handling
  */
 
-import express from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import cors from 'cors';
+import rateLimit from 'express-rate-limit';
 import B2 from 'backblaze-b2';
 import { v4 as uuidv4 } from 'uuid';
+
+// Types
+interface LogEntry {
+  severity: 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL';
+  message: string;
+  timestamp: string;
+  requestId?: string;
+  [key: string]: any;
+}
+
+interface AppError extends Error {
+  statusCode?: number;
+  code?: string;
+  details?: any;
+}
+
+// Structured logging utility
+const log = {
+  debug: (message: string, meta?: Record<string, any>, requestId?: string) => {
+    writeLog('DEBUG', message, meta, requestId);
+  },
+  info: (message: string, meta?: Record<string, any>, requestId?: string) => {
+    writeLog('INFO', message, meta, requestId);
+  },
+  warning: (message: string, meta?: Record<string, any>, requestId?: string) => {
+    writeLog('WARNING', message, meta, requestId);
+  },
+  error: (message: string, meta?: Record<string, any>, requestId?: string) => {
+    writeLog('ERROR', message, meta, requestId);
+  },
+  critical: (message: string, meta?: Record<string, any>, requestId?: string) => {
+    writeLog('CRITICAL', message, meta, requestId);
+  },
+};
+
+function writeLog(severity: LogEntry['severity'], message: string, meta?: Record<string, any>, requestId?: string) {
+  const entry: LogEntry = {
+    severity,
+    message,
+    timestamp: new Date().toISOString(),
+    ...(requestId && { requestId }),
+    ...(meta && meta),
+  };
+  
+  // Cloud Run expects structured JSON logs
+  console.log(JSON.stringify(entry));
+}
+
+// Request ID middleware
+const requestIdMiddleware = (req: Request, res: Response, next: NextFunction) => {
+  const requestId = req.headers['x-request-id'] as string || uuidv4();
+  req.headers['x-request-id'] = requestId;
+  res.setHeader('X-Request-ID', requestId);
+  (req as any).requestId = requestId;
+  next();
+};
+
+// Security headers middleware
+const securityHeadersMiddleware = (_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-XSS-Protection', '1; mode=block');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+};
+
+// Request logging middleware
+const requestLoggingMiddleware = (req: Request, res: Response, next: NextFunction) => {
+  const requestId = (req as any).requestId;
+  const startTime = Date.now();
+  
+  log.info('Incoming request', {
+    method: req.method,
+    path: req.path,
+    userAgent: req.get('user-agent'),
+    ip: req.ip,
+  }, requestId);
+  
+  res.on('finish', () => {
+    const duration = Date.now() - startTime;
+    log.info('Request completed', {
+      method: req.method,
+      path: req.path,
+      statusCode: res.statusCode,
+      duration: `${duration}ms`,
+    }, requestId);
+  });
+  
+  next();
+};
+
+// Error handling middleware
+const errorHandler = (err: AppError, req: Request, res: Response, _next: NextFunction) => {
+  const requestId = (req as any).requestId;
+  const statusCode = err.statusCode || 500;
+  const severity = statusCode >= 500 ? 'ERROR' : 'WARNING';
+  
+  log[severity.toLowerCase() as keyof typeof log]('Request error', {
+    error: err.message,
+    stack: process.env.NODE_ENV === 'development' ? err.stack : undefined,
+    statusCode,
+    code: err.code,
+  }, requestId);
+  
+  res.status(statusCode).json({
+    error: err.message || 'Internal server error',
+    code: err.code || 'INTERNAL_ERROR',
+    requestId,
+    timestamp: new Date().toISOString(),
+    ...(process.env.NODE_ENV === 'development' && { details: err.details }),
+  });
+};
 
 const app = express();
 const PORT = process.env.PORT || 8080;
 
+// Trust proxy (Cloud Run sits behind a load balancer)
+app.set('trust proxy', true);
+
+// Request ID middleware (must be first)
+app.use(requestIdMiddleware);
+
+// Security headers
+app.use(securityHeadersMiddleware);
+
+// Request logging
+app.use(requestLoggingMiddleware);
+
 // Configure CORS - adjust origins based on your frontend domain
+const allowedOrigins = process.env.ALLOWED_ORIGINS?.split(',').map(o => o.trim()) || ['*'];
 app.use(cors({
-  origin: process.env.ALLOWED_ORIGINS?.split(',') || '*',
+  origin: (origin, callback) => {
+    if (allowedOrigins.includes('*') || !origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS'));
+    }
+  },
   credentials: true,
+  maxAge: 86400, // 24 hours
 }));
 
-// Parse JSON bodies
-app.use(express.json());
+// Rate limiting - protect against abuse
+const uploadRateLimiter = rateLimit({
+  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10), // 15 minutes default
+  max: parseInt(process.env.RATE_LIMIT_MAX || '100', 10), // 100 requests per window
+  message: 'Too many upload requests from this IP, please try again later.',
+  standardHeaders: true, // Return rate limit info in `RateLimit-*` headers
+  legacyHeaders: false, // Disable `X-RateLimit-*` headers
+  skip: (req) => {
+    // Skip rate limiting for health checks
+    return req.path === '/health' || req.path === '/ready';
+  },
+});
+
+// Apply rate limiting to upload endpoint
+app.use('/v1/archive', uploadRateLimiter);
+
+// Parse JSON bodies (with size limit)
+app.use(express.json({ limit: '1mb' }));
 
 // Configure multer for file uploads (in-memory storage)
+const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE || '10485760', 10); // Default 10MB
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 10 * 1024 * 1024, // 10MB limit
+    fileSize: MAX_FILE_SIZE,
+  },
+  fileFilter: (_req, file, cb) => {
+    // Basic file type validation
+    const allowedMimeTypes = [
+      'image/jpeg',
+      'image/jpg',
+      'image/png',
+      'image/gif',
+      'image/webp',
+      'video/mp4',
+      'video/webm',
+      'application/pdf',
+    ];
+    
+    if (!file.mimetype || allowedMimeTypes.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error(`File type ${file.mimetype} not allowed`));
+    }
   },
 });
 
 // Initialize Backblaze B2 client
-const b2Config: any = {
+interface B2Config {
+  applicationKeyId: string;
+  applicationKey: string;
+  apiUrl?: string;
+}
+
+const b2Config: B2Config = {
   applicationKeyId: process.env.B2_KEY_ID!,
   applicationKey: process.env.B2_APP_KEY!,
 };
@@ -49,33 +233,130 @@ const B2_BUCKET = process.env.B2_BUCKET || 'meowacc-archive';
 const B2_BUCKET_ID = process.env.B2_BUCKET_ID!;
 const B2_PUBLIC_URL = process.env.B2_PUBLIC_URL;
 
+// Service health state
+let isShuttingDown = false;
+let isReady = false;
+
 // Validate required environment variables
 const requiredEnvVars = ['B2_KEY_ID', 'B2_APP_KEY', 'B2_BUCKET_ID'];
 const missingVars = requiredEnvVars.filter(varName => !process.env[varName]);
 
 if (missingVars.length > 0) {
-  console.error('❌ Missing required environment variables:', missingVars.join(', '));
-  console.error('Please set these variables before starting the service.');
+  log.critical('Missing required environment variables', { missingVars });
   process.exit(1);
 }
 
-// Health check endpoint
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+// Initialize B2 connection on startup
+(async () => {
+  try {
+    await b2.authorize();
+    isReady = true;
+    log.info('B2 client initialized successfully', { bucket: B2_BUCKET });
+  } catch (error: any) {
+    log.critical('Failed to initialize B2 client', { error: error.message });
+    process.exit(1);
+  }
+})();
+
+// Liveness probe - indicates the container is running
+app.get('/health', (_req: Request, res: Response) => {
+  res.json({ 
+    status: 'ok', 
+    timestamp: new Date().toISOString(),
+    service: 'meowacc-uploader',
+  });
+});
+
+// Readiness probe - indicates the service is ready to accept traffic
+app.get('/ready', async (_req: Request, res: Response) => {
+  const requestId = (_req as any).requestId;
+  
+  if (isShuttingDown) {
+    log.warning('Service is shutting down', {}, requestId);
+    return res.status(503).json({
+      status: 'shutting_down',
+      timestamp: new Date().toISOString(),
+    });
+  }
+  
+  if (!isReady) {
+    log.warning('Service is not ready', {}, requestId);
+    return res.status(503).json({
+      status: 'not_ready',
+      timestamp: new Date().toISOString(),
+    });
+  }
+  
+  // Optionally check B2 connection
+  try {
+    await b2.authorize();
+    res.json({
+      status: 'ready',
+      timestamp: new Date().toISOString(),
+      checks: {
+        b2: 'ok',
+      },
+    });
+  } catch (error: any) {
+    log.error('Readiness check failed', { error: error.message }, requestId);
+    res.status(503).json({
+      status: 'not_ready',
+      timestamp: new Date().toISOString(),
+      checks: {
+        b2: 'failed',
+      },
+    });
+  }
 });
 
 // Main upload endpoint
-app.post('/v1/archive', upload.single('file'), async (req, res) => {
+app.post('/v1/archive', upload.single('file'), async (req: Request, res: Response, next: NextFunction) => {
+  const requestId = (req as any).requestId;
+  
   try {
+    // Check if service is shutting down
+    if (isShuttingDown) {
+      const err: AppError = new Error('Service is shutting down');
+      err.statusCode = 503;
+      err.code = 'SERVICE_UNAVAILABLE';
+      return next(err);
+    }
+    
     // Validate required fields
     if (!req.file) {
-      return res.status(400).json({
-        error: 'No file provided',
-        message: 'Please include a file in the multipart/form-data request',
-      });
+      const err: AppError = new Error('No file provided');
+      err.statusCode = 400;
+      err.code = 'MISSING_FILE';
+      err.details = { message: 'Please include a file in the multipart/form-data request' };
+      return next(err);
     }
 
-    const { timestamp, client_version, tags } = req.body;
+    // Validate file size
+    if (req.file.size > MAX_FILE_SIZE) {
+      const err: AppError = new Error(`File size exceeds maximum allowed size of ${MAX_FILE_SIZE} bytes`);
+      err.statusCode = 400;
+      err.code = 'FILE_TOO_LARGE';
+      return next(err);
+    }
+
+    // Sanitize and validate input
+    const timestamp = req.body.timestamp ? String(req.body.timestamp).trim() : undefined;
+    const client_version = req.body.client_version ? String(req.body.client_version).trim().substring(0, 100) : undefined;
+    const tags = req.body.tags ? String(req.body.tags).trim().substring(0, 500) : undefined;
+
+    // Validate timestamp format if provided
+    if (timestamp && isNaN(Date.parse(timestamp))) {
+      const err: AppError = new Error('Invalid timestamp format. Expected ISO 8601 format.');
+      err.statusCode = 400;
+      err.code = 'INVALID_TIMESTAMP';
+      return next(err);
+    }
+
+    log.info('Starting file upload', {
+      fileName: req.file.originalname,
+      fileSize: req.file.size,
+      contentType: req.file.mimetype,
+    }, requestId);
 
     // Authenticate with B2
     await b2.authorize();
@@ -88,21 +369,29 @@ app.post('/v1/archive', upload.single('file'), async (req, res) => {
     const uploadUrl = uploadUrlResponse.data.uploadUrl;
     const uploadAuthToken = uploadUrlResponse.data.authorizationToken;
 
-    // Generate a unique file name
+    // Generate a unique file name with sanitization
     const originalFileName = req.file.originalname || `meowacc-${Date.now()}.png`;
-    const fileExtension = originalFileName.split('.').pop() || 'png';
-    const uniqueFileName = `archive/${new Date().toISOString().split('T')[0]}/${uuidv4()}.${fileExtension}`;
+    // Sanitize filename - remove path components and dangerous characters
+    const sanitizedOriginalName = originalFileName
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .replace(/\.\./g, '')
+      .substring(0, 255);
+    const fileExtension = sanitizedOriginalName.split('.').pop()?.toLowerCase() || 'png';
+    const datePrefix = new Date().toISOString().split('T')[0];
+    const uniqueFileName = `archive/${datePrefix}/${uuidv4()}.${fileExtension}`;
 
     // Prepare file info/metadata
     const fileInfo: Record<string, string> = {
-      originalName: originalFileName,
+      originalName: sanitizedOriginalName,
       timestamp: timestamp || new Date().toISOString(),
       clientVersion: client_version || 'unknown',
       tags: tags || 'meowacc',
       contentType: req.file.mimetype || 'image/png',
+      requestId,
     };
 
     // Upload file to B2
+    const uploadStartTime = Date.now();
     const uploadResponse = await b2.uploadFile({
       uploadUrl: uploadUrl,
       uploadAuthToken: uploadAuthToken,
@@ -112,6 +401,7 @@ app.post('/v1/archive', upload.single('file'), async (req, res) => {
       info: fileInfo,
       contentLength: req.file.size,
     });
+    const uploadDuration = Date.now() - uploadStartTime;
 
     // Build public URL if configured
     const publicUrl = B2_PUBLIC_URL 
@@ -119,7 +409,7 @@ app.post('/v1/archive', upload.single('file'), async (req, res) => {
       : undefined;
 
     // Return success response
-    const response: any = {
+    const response = {
       success: true,
       fileId: uploadResponse.data.fileId,
       fileName: uniqueFileName,
@@ -127,44 +417,103 @@ app.post('/v1/archive', upload.single('file'), async (req, res) => {
       contentType: uploadResponse.data.contentType,
       uploadTimestamp: new Date().toISOString(),
       metadata: {
-        timestamp,
+        timestamp: timestamp || new Date().toISOString(),
         client_version,
         tags,
       },
+      ...(publicUrl && { publicUrl }),
     };
 
-    // Add public URL if available
-    if (publicUrl) {
-      response.publicUrl = publicUrl;
-    }
+    log.info('File uploaded successfully', {
+      fileId: uploadResponse.data.fileId,
+      fileName: uniqueFileName,
+      fileSize: uploadResponse.data.contentLength,
+      uploadDuration: `${uploadDuration}ms`,
+    }, requestId);
 
-    console.log('✨ Successfully uploaded to Backblaze B2:', response);
     res.status(200).json(response);
 
   } catch (error: any) {
-    console.error('❌ Error uploading to Backblaze B2:', error);
+    log.error('File upload failed', {
+      error: error.message,
+      fileName: req.file?.originalname,
+      fileSize: req.file?.size,
+      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined,
+    }, requestId);
     
-    // Provide helpful error messages without exposing sensitive details
-    const statusCode = error.response?.status || 500;
-    const errorMessage = error.response?.data?.message || error.message || 'Internal server error';
-
-    res.status(statusCode).json({
-      error: 'Upload failed',
-      message: errorMessage,
-      timestamp: new Date().toISOString(),
-    });
+    // Create structured error
+    const appError: AppError = new Error(error.response?.data?.message || error.message || 'Upload failed');
+    appError.statusCode = error.response?.status || 500;
+    appError.code = error.response?.status === 400 ? 'BAD_REQUEST' : 
+                    error.response?.status === 401 ? 'UNAUTHORIZED' :
+                    error.response?.status === 403 ? 'FORBIDDEN' : 'UPLOAD_FAILED';
+    appError.details = process.env.NODE_ENV === 'development' ? error.response?.data : undefined;
+    
+    next(appError);
   }
 });
 
+// 404 handler
+app.use((_req: Request, res: Response) => {
+  res.status(404).json({
+    error: 'Not Found',
+    message: 'The requested resource was not found',
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// Error handler (must be last)
+app.use(errorHandler);
+
+// Graceful shutdown handler
+const gracefulShutdown = (signal: string) => {
+  log.info(`Received ${signal}, starting graceful shutdown`);
+  isShuttingDown = true;
+  
+  // Stop accepting new requests
+  server.close(() => {
+    log.info('HTTP server closed');
+    process.exit(0);
+  });
+  
+  // Force shutdown after timeout
+  const shutdownTimeout = setTimeout(() => {
+    log.critical('Forced shutdown after timeout');
+    process.exit(1);
+  }, 30000); // 30 seconds
+  
+  // Clear timeout if shutdown completes
+  process.once('SIGTERM', () => clearTimeout(shutdownTimeout));
+};
+
+// Handle shutdown signals (Cloud Run sends SIGTERM)
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+// Handle uncaught exceptions
+process.on('uncaughtException', (error: Error) => {
+  log.critical('Uncaught exception', { error: error.message, stack: error.stack });
+  process.exit(1);
+});
+
+// Handle unhandled promise rejections
+process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
+  log.critical('Unhandled promise rejection', { 
+    reason: reason?.message || String(reason),
+    promise: String(promise),
+  });
+  process.exit(1);
+});
+
 // Start server
-app.listen(PORT, () => {
-  console.log(`🚀 Cloud Run service listening on port ${PORT}`);
-  console.log(`📦 B2 Bucket: ${B2_BUCKET}`);
-  if (process.env.B2_REGION) {
-    console.log(`🌍 B2 Region: ${process.env.B2_REGION}`);
-  }
-  if (B2_PUBLIC_URL) {
-    console.log(`🔗 B2 Public URL: ${B2_PUBLIC_URL}`);
-  }
+const server = app.listen(PORT, () => {
+  log.info('Cloud Run service started', {
+    port: PORT,
+    nodeEnv: process.env.NODE_ENV || 'production',
+    bucket: B2_BUCKET,
+    ...(process.env.B2_REGION && { region: process.env.B2_REGION }),
+    ...(B2_PUBLIC_URL && { publicUrl: B2_PUBLIC_URL }),
+    maxFileSize: `${MAX_FILE_SIZE} bytes`,
+  });
 });
 

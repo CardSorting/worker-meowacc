@@ -1,32 +1,70 @@
 # Cloud Build configuration for automated deployments
+# Follows Cloud Run best practices for CI/CD
+
+options:
+  # Use machine type optimized for Docker builds
+  machineType: 'E2_HIGHCPU_8'
+  # Enable logging
+  logging: CLOUD_LOGGING_ONLY
+  # Set substitution variables
+  substitutionOption: 'ALLOW_LOOSE'
+
 steps:
-  # Build the container image
+  # Build the container image with build args for cache optimization
   - name: 'gcr.io/cloud-builders/docker'
-    args: ['build', '-t', 'gcr.io/$PROJECT_ID/meowacc-uploader:$SHORT_SHA', '-t', 'gcr.io/$PROJECT_ID/meowacc-uploader:latest', '.']
+    id: 'build-image'
+    args:
+      - 'build'
+      - '--tag=gcr.io/$PROJECT_ID/meowacc-uploader:$SHORT_SHA'
+      - '--tag=gcr.io/$PROJECT_ID/meowacc-uploader:latest'
+      - '--cache-from=gcr.io/$PROJECT_ID/meowacc-uploader:latest'
+      - '.'
+    timeout: '1200s'  # 20 minutes
     
-  # Push the container image to Container Registry
+  # Push the container image to Container Registry (tagged with commit SHA)
   - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-sha-tag'
     args: ['push', 'gcr.io/$PROJECT_ID/meowacc-uploader:$SHORT_SHA']
+    waitFor: ['build-image']
+    timeout: '600s'
     
+  # Push the container image to Container Registry (latest tag)
   - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-latest-tag'
     args: ['push', 'gcr.io/$PROJECT_ID/meowacc-uploader:latest']
+    waitFor: ['build-image']
+    timeout: '600s'
     
-  # Deploy container image to Cloud Run
+  # Deploy container image to Cloud Run with best practices
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'deploy-cloud-run'
     entrypoint: gcloud
     args:
       - 'run'
       - 'deploy'
       - 'meowacc-uploader'
-      - '--image'
-      - 'gcr.io/$PROJECT_ID/meowacc-uploader:$SHORT_SHA'
-      - '--region'
-      - 'us-central1'
-      - '--platform'
-      - 'managed'
+      - '--image=gcr.io/$PROJECT_ID/meowacc-uploader:$SHORT_SHA'
+      - '--region=us-central1'
+      - '--platform=managed'
       - '--allow-unauthenticated'
+      - '--memory=512Mi'
+      - '--cpu=1'
+      - '--timeout=60s'
+      - '--max-instances=10'
+      - '--min-instances=0'
+      - '--concurrency=80'
+      - '--port=8080'
+      # Health check configuration
+      - '--health-check-path=/health'
+      # Revision annotations for better tracking
+      - '--revision-annotations=commit-sha=$SHORT_SHA,commit-branch=$BRANCH_NAME'
+    waitFor: ['push-sha-tag', 'push-latest-tag']
+    timeout: '600s'
 
 images:
   - 'gcr.io/$PROJECT_ID/meowacc-uploader:$SHORT_SHA'
   - 'gcr.io/$PROJECT_ID/meowacc-uploader:latest'
+
+# Build timeout
+timeout: '1800s'  # 30 minutes total
 

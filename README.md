@@ -8,8 +8,19 @@ Cloud Run service that handles file uploads and securely stores them in Backblaz
 - Secure server-side Backblaze B2 integration
 - Automatic file naming with UUID
 - Metadata storage (timestamp, client version, tags)
-- CORS support
-- Health check endpoint
+- CORS support with configurable origins
+- Health check endpoints (liveness and readiness)
+- **Industry best practices for Cloud Run:**
+  - Structured JSON logging with severity levels
+  - Graceful shutdown handling (SIGTERM)
+  - Security headers middleware
+  - Request ID tracking for observability
+  - Rate limiting protection
+  - Input validation and sanitization
+  - Comprehensive error handling
+  - Multi-stage Docker builds
+  - Non-root container user
+  - Separate readiness/liveness probes
 
 ## Prerequisites
 
@@ -44,6 +55,10 @@ Fill in your Backblaze B2 credentials:
 - `B2_REGION`: B2 region (optional)
 - `B2_PUBLIC_URL`: Public URL base for uploaded files (optional)
 - `ALLOWED_ORIGINS`: Comma-separated list of allowed CORS origins
+- `MAX_FILE_SIZE`: Maximum file size in bytes (optional, defaults to 10MB)
+- `RATE_LIMIT_WINDOW_MS`: Rate limit window in milliseconds (optional, defaults to 15 minutes)
+- `RATE_LIMIT_MAX`: Maximum requests per window (optional, defaults to 100)
+- `NODE_ENV`: Node environment (optional, defaults to 'production')
 
 ### 3. Build Locally (Optional)
 
@@ -150,13 +165,40 @@ Note: `publicUrl` is only included if `B2_PUBLIC_URL` environment variable is co
 
 ### GET /health
 
-Health check endpoint.
+Liveness probe endpoint. Indicates the container is running.
 
 **Response:**
 ```json
 {
   "status": "ok",
-  "timestamp": "2024-01-15T10:30:00.000Z"
+  "timestamp": "2024-01-15T10:30:00.000Z",
+  "service": "meowacc-uploader"
+}
+```
+
+### GET /ready
+
+Readiness probe endpoint. Indicates the service is ready to accept traffic. Checks B2 connection status.
+
+**Response (Ready):**
+```json
+{
+  "status": "ready",
+  "timestamp": "2024-01-15T10:30:00.000Z",
+  "checks": {
+    "b2": "ok"
+  }
+}
+```
+
+**Response (Not Ready):**
+```json
+{
+  "status": "not_ready",
+  "timestamp": "2024-01-15T10:30:00.000Z",
+  "checks": {
+    "b2": "failed"
+  }
 }
 ```
 
@@ -183,8 +225,28 @@ This helps organize files by date and ensures unique file names.
 
 - Environment variables store sensitive B2 credentials
 - CORS is configured to restrict origins
-- File size is limited to 10MB by default
+- File size is limited to 10MB by default (configurable)
+- Rate limiting protects against abuse
+- Security headers (X-Content-Type-Options, X-Frame-Options, etc.)
+- Input validation and sanitization
+- Non-root container user
+- File type validation
 - The service can be deployed with authentication if needed
+
+## Cloud Run Best Practices
+
+This service implements industry-standard best practices for Cloud Run:
+
+1. **Structured Logging**: JSON-formatted logs with severity levels for better observability
+2. **Graceful Shutdown**: Handles SIGTERM signals properly for zero-downtime deployments
+3. **Health Checks**: Separate liveness (`/health`) and readiness (`/ready`) endpoints
+4. **Request Tracking**: Request ID headers for tracing requests across services
+5. **Security Headers**: Standard security headers to prevent common attacks
+6. **Rate Limiting**: Protection against abuse and DDoS attacks
+7. **Error Handling**: Structured error responses with appropriate HTTP status codes
+8. **Container Security**: Multi-stage builds and non-root user
+9. **Resource Optimization**: Efficient Docker image with minimal layers
+10. **Observability**: Comprehensive logging for debugging and monitoring
 
 ## Monitoring
 
