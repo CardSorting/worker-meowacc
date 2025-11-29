@@ -1,0 +1,188 @@
+# Meowacc Backblaze Upload Service
+
+Cloud Run service that handles file uploads and securely stores them in Backblaze B2 storage.
+
+## Features
+
+- Accepts multipart/form-data uploads
+- Secure server-side Backblaze B2 integration
+- Automatic file naming with UUID
+- Metadata storage (timestamp, client version, tags)
+- CORS support
+- Health check endpoint
+
+## Prerequisites
+
+- Google Cloud SDK installed and configured
+- Backblaze B2 account with:
+  - Application Key ID
+  - Application Key
+  - Bucket ID and Name
+
+## Setup
+
+### 1. Install Dependencies
+
+```bash
+npm install
+```
+
+### 2. Configure Environment Variables
+
+Create a `.env` file based on `.env.example`:
+
+```bash
+cp .env.example .env
+```
+
+Fill in your Backblaze B2 credentials:
+- `B2_KEY_ID`: Your B2 application key ID (required)
+- `B2_APP_KEY`: Your B2 application key (required)
+- `B2_BUCKET_ID`: Your B2 bucket ID (required)
+- `B2_BUCKET`: Your B2 bucket name (optional, defaults to 'meowacc-archive')
+- `B2_ENDPOINT`: B2 API endpoint URL (optional, auto-detected if not provided)
+- `B2_REGION`: B2 region (optional)
+- `B2_PUBLIC_URL`: Public URL base for uploaded files (optional)
+- `ALLOWED_ORIGINS`: Comma-separated list of allowed CORS origins
+
+### 3. Build Locally (Optional)
+
+```bash
+npm run build
+npm start
+```
+
+For development with hot-reload:
+
+```bash
+npm run dev
+```
+
+## Deployment to Google Cloud Run
+
+### 1. Build and Push Docker Image
+
+```bash
+# Set your Google Cloud project
+gcloud config set project YOUR_PROJECT_ID
+
+# Build and push the container
+gcloud builds submit --tag gcr.io/YOUR_PROJECT_ID/meowacc-uploader
+
+# Or use Docker directly
+docker build -t gcr.io/YOUR_PROJECT_ID/meowacc-uploader .
+docker push gcr.io/YOUR_PROJECT_ID/meowacc-uploader
+```
+
+### 2. Deploy to Cloud Run
+
+```bash
+gcloud run deploy meowacc-uploader \
+  --image gcr.io/YOUR_PROJECT_ID/meowacc-uploader \
+  --platform managed \
+  --region us-central1 \
+  --allow-unauthenticated \
+  --set-env-vars B2_KEY_ID=your_key_id \
+  --set-env-vars B2_APP_KEY=your_key \
+  --set-env-vars B2_BUCKET_ID=your_bucket_id \
+  --set-env-vars B2_BUCKET=meowacc-archive \
+  --set-env-vars REDACTED_SECREThttps://your-bucket-url.s3.backblazeb2.com \
+  --set-env-vars ALLOWED_ORIGINS=https://yourdomain.com \
+  --memory 512Mi \
+  --cpu 1 \
+  --timeout 60s \
+  --max-instances 10
+```
+
+### 3. Set up Custom Domain (Optional)
+
+To use `https://api.meowacc.com/v1/archive`:
+
+1. Map your domain to Cloud Run service
+2. Update the service URL in your frontend code
+
+## API Endpoints
+
+### POST /v1/archive
+
+Uploads a file to Backblaze B2.
+
+**Request:**
+- Method: POST
+- Content-Type: multipart/form-data
+- Body:
+  - `file`: The file to upload (required)
+  - `timestamp`: ISO timestamp (optional)
+  - `client_version`: Client version string (optional)
+  - `tags`: Comma-separated tags (optional)
+
+**Response:**
+```json
+{
+  "success": true,
+  "fileId": "4_zbucketid_fileid",
+  "fileName": "archive/2024-01-15/uuid.png",
+  "fileSize": 12345,
+  "contentType": "image/png",
+  "uploadTimestamp": "2024-01-15T10:30:00.000Z",
+  "publicUrl": "https://your-bucket-url.s3.backblazeb2.com/archive/2024-01-15/uuid.png",
+  "metadata": {
+    "timestamp": "2024-01-15T10:30:00.000Z",
+    "client_version": "2.0.0",
+    "tags": "meowacc,anime,y2k"
+  }
+}
+```
+
+Note: `publicUrl` is only included if `B2_PUBLIC_URL` environment variable is configured.
+
+### GET /health
+
+Health check endpoint.
+
+**Response:**
+```json
+{
+  "status": "ok",
+  "timestamp": "2024-01-15T10:30:00.000Z"
+}
+```
+
+## Error Handling
+
+The service returns appropriate HTTP status codes:
+
+- `200`: Upload successful
+- `400`: Bad request (missing file, invalid data)
+- `500`: Internal server error
+
+## File Organization
+
+Files are stored in B2 with the following structure:
+```
+archive/
+  YYYY-MM-DD/
+    {uuid}.{extension}
+```
+
+This helps organize files by date and ensures unique file names.
+
+## Security Considerations
+
+- Environment variables store sensitive B2 credentials
+- CORS is configured to restrict origins
+- File size is limited to 10MB by default
+- The service can be deployed with authentication if needed
+
+## Monitoring
+
+You can monitor the service using:
+- Cloud Run logs: `gcloud run services logs read meowacc-uploader`
+- Cloud Monitoring dashboard in Google Cloud Console
+
+## Troubleshooting
+
+1. **Upload fails**: Check B2 credentials and bucket permissions
+2. **CORS errors**: Verify `ALLOWED_ORIGINS` includes your frontend domain
+3. **Timeout errors**: Increase Cloud Run timeout or optimize file processing
+
