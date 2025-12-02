@@ -200,15 +200,15 @@ class MetricsCollector {
   }
 
   /**
-   * Record error
+   * Record error with enhanced categorization
    */
-  recordError(error: Error, jobId: string, errorType?: string, errorCode?: string): void {
+  recordError(error: Error, jobId: string, errorType?: string, errorCode?: string, errorCategory?: string): void {
     this.metrics.errors.total++;
     
     // Track by type
-    const type = errorType || error.name || 'Unknown';
-    const current = this.metrics.errors.byType.get(type) || 0;
-    this.metrics.errors.byType.set(type, current + 1);
+    const errorTypeName = errorType || error.name || 'Unknown';
+    const current = this.metrics.errors.byType.get(errorTypeName) || 0;
+    this.metrics.errors.byType.set(errorTypeName, current + 1);
     
     // Track by code
     if (errorCode) {
@@ -216,11 +216,21 @@ class MetricsCollector {
       this.metrics.errors.byCode.set(errorCode, currentCode + 1);
     }
     
-    // Add to recent errors
+    // Track by category if provided
+    if (errorCategory) {
+      const categoryKey = `category:${errorCategory}`;
+      const currentCategory = this.metrics.errors.byType.get(categoryKey) || 0;
+      this.metrics.errors.byType.set(categoryKey, currentCategory + 1);
+    }
+    
+    // Add to recent errors with enhanced metadata
     this.metrics.errors.recent.push({
       timestamp: new Date().toISOString(),
       error: error.message,
       jobId,
+      ...(errorType && { errorType }),
+      ...(errorCode && { errorCode }),
+      ...(errorCategory && { errorCategory }),
     });
     
     // Keep only last N errors

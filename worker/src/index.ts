@@ -29,6 +29,7 @@ import { getConfig, WorkerConfig } from './config.js';
 import { metrics } from './metrics.js';
 import { validateJobMessage, sanitizePrompt, validateAndSanitizeImage } from './validation.js';
 import { extractMessageMetadata, ensureJobExists, verifyRedisUpdate, setLogger } from './alignment.js';
+import { tracing } from './tracing.js';
 
 // Load and validate configuration
 let config: WorkerConfig;
@@ -337,26 +338,72 @@ async function processGenerateJob(
 }
 
 /**
- * Check if error is retryable
+ * Categorize error for better handling and observability
  */
-function isRetryableError(error: any): boolean {
-  // Retry on rate limits, timeouts, network errors
-  if (error.status === 429 || error.status === 503 || error.status === 502) {
-    return true;
-  }
-
-  // Retry on network errors
+function categorizeError(error: any): 'network' | 'rate_limit' | 'timeout' | 'validation' | 'authentication' | 'server_error' | 'unknown' {
+  // Network errors
   if (
     error.code === 'ETIMEDOUT' ||
     error.code === 'ECONNRESET' ||
     error.code === 'ECONNREFUSED' ||
-    error.code === 'ENOTFOUND'
+    error.code === 'ENOTFOUND' ||
+    error.code === 'ECONNABORTED'
   ) {
+    return 'network';
+  }
+
+  // Rate limit errors
+  if (error.status === 429 || error.code === 'RATE_LIMIT_EXCEEDED') {
+    return 'rate_limit';
+  }
+
+  // Timeout errors
+  if (error.code === 'ETIMEDOUT' || error.message?.includes('timeout')) {
+    return 'timeout';
+  }
+
+  // Validation errors
+  if (error.status === 400 || error.name === 'ValidationError') {
+    return 'validation';
+  }
+
+  // Authentication errors
+  if (error.status === 401 || error.status === 403) {
+    return 'authentication';
+  }
+
+  // Server errors
+  if (error.status >= 500 || error.status === 502 || error.status === 503) {
+    return 'server_error';
+  }
+
+  return 'unknown';
+}
+
+/**
+ * Check if error is retryable
+ * Enhanced with better categorization
+ */
+function isRetryableError(error: any): boolean {
+  const category = categorizeError(error);
+  
+  // Always retry network, rate limit, timeout, and server errors
+  if (['network', 'rate_limit', 'timeout', 'server_error'].includes(category)) {
     return true;
   }
 
-  // Don't retry on validation errors, authentication errors, etc.
-  if (error.status === 400 || error.status === 401 || error.status === 403) {
+  // Never retry validation or authentication errors
+  if (['validation', 'authentication'].includes(category)) {
+    return false;
+  }
+
+  // Retry on specific HTTP status codes
+  if (error.status === 429 || error.status === 503 || error.status === 502) {
+    return true;
+  }
+
+  // Don't retry on client errors (4xx except 429)
+  if (error.status >= 400 && error.status < 500 && error.status !== 429) {
     return false;
   }
 
@@ -383,6 +430,17 @@ async function handleJobMessage(
   // Extract message metadata for tracking (aligned with backend)
   const messageId = rawMessage.properties.messageId || rawMessage.properties.headers?.['x-message-id'];
   const deliveryTag = rawMessage.fields.deliveryTag;
+
+  // Create trace context for distributed tracing
+  const traceContext = tracing.createTraceContext(correlationId, jobId, messageId);
+  const spanId: string | undefined = config.worker.enableTracing 
+    ? tracing.startSpan(`process.${type}`, traceContext, { 
+        type, 
+        jobId, 
+        correlationId: correlationId || '', 
+        messageId: messageId || '' 
+      })
+    : undefined;
 
   // Validate message structure if enabled
   if (config.security.enableInputValidation) {
@@ -588,6 +646,8 @@ async function handleJobMessage(
     // This ensures Redis and RabbitMQ are in sync before acknowledging
     // Aligned with backend: verify Redis update before acknowledging message
     // Enhanced with multiple verification attempts and exponential backoff
+    // NOTE: The RabbitMQ service also performs verification in processMessage()
+    // This is an additional verification layer for extra safety
     let redisUpdateVerified = false;
     let verificationAttempt = 0;
     const maxVerificationAttempts = 5;
@@ -595,10 +655,20 @@ async function handleJobMessage(
     
     while (!redisUpdateVerified && verificationAttempt < maxVerificationAttempts) {
       const attemptStartTime = Date.now();
-      redisUpdateVerified = await verifyRedisUpdate(jobId, 'completed', 200);
-      
-      if (redisUpdateVerified) {
-        break;
+      try {
+        redisUpdateVerified = await verifyRedisUpdate(jobId, 'completed', 200);
+        
+        if (redisUpdateVerified) {
+          break;
+        }
+      } catch (verifyError: any) {
+        log.warning('Redis verification attempt failed', {
+          jobId,
+          correlationId,
+          messageId,
+          attempt: verificationAttempt + 1,
+          error: verifyError.message,
+        });
       }
       
       verificationAttempt++;
@@ -620,8 +690,10 @@ async function handleJobMessage(
         correlationId,
         messageId,
         attempts: verificationAttempt,
-        note: 'Job processing completed but Redis status verification timed out',
+        note: 'Job processing completed but Redis status verification timed out. RabbitMQ service will also verify.',
       });
+      // Don't throw - let RabbitMQ service handle final verification
+      // This is a best-effort verification, the RabbitMQ service has the final say
     }
 
     const processingTime = Date.now() - startTime;
@@ -637,20 +709,32 @@ async function handleJobMessage(
       verificationAttempts: verificationAttempt,
     });
 
+    // End tracing span if enabled
+    if (spanId && config.worker.enableTracing) {
+      tracing.endSpan(spanId, {
+        success: true,
+        processingTime,
+        redisUpdateVerified,
+      });
+    }
+
   } catch (error: any) {
     const processingTime = Date.now() - startTime;
     
-    // Record error metrics
+    // Record error metrics with enhanced categorization
     const errorType = error.name || 'UnknownError';
     const errorCode = error.code || error.status || 'UNKNOWN';
-    metrics.recordError(error, jobId, errorType, String(errorCode));
+    const errorCategory = categorizeError(error);
+    metrics.recordError(error, jobId, errorType, String(errorCode), errorCategory);
     metrics.recordJobComplete(type, processingTime, false, jobId);
-
+    
+    // Log error with enhanced categorization for better observability
     log.error('Job processing failed', { 
       jobId, 
       error: error.message,
       errorType,
       errorCode,
+      errorCategory,
       correlationId,
       messageId,
       processingTime: `${processingTime}ms`,
@@ -700,11 +784,13 @@ async function handleJobMessage(
       // Don't throw - continue with retry logic
     }
 
-    // Determine if error is retryable (aligned with backend error handling)
+    // Enhanced error categorization and retry logic (aligned with backend)
     const isRetryable = isRetryableError(error);
     const messageRetryCount = (rawMessage.properties.headers?.['x-retry-count'] || 0) as number;
     const maxRetries = config.rabbitMQ.maxRetries;
 
+    // Use errorCategory from above (already calculated)
+    
     // Check if error is from Gemini API and has retryable flag
     const geminiRetryable = error.retryable !== false && (
       error.code === 'RATE_LIMIT_EXCEEDED' ||
@@ -712,7 +798,13 @@ async function handleJobMessage(
       error.status >= 500
     );
 
-    if ((isRetryable || geminiRetryable) && messageRetryCount < maxRetries) {
+    // Enhanced retry decision logic
+    const shouldRetry = (isRetryable || geminiRetryable) && 
+                        messageRetryCount < maxRetries &&
+                        errorCategory !== 'validation' &&
+                        errorCategory !== 'authentication';
+
+    if (shouldRetry) {
       metrics.recordJobRetry();
       log.info('Retryable error, will requeue', { 
         jobId,
@@ -720,20 +812,44 @@ async function handleJobMessage(
         maxRetries,
         correlationId,
         messageId,
+        errorCategory,
+        errorType: error.name || 'Unknown',
       });
       // Don't acknowledge - let RabbitMQ handle requeue (aligned with backend)
       throw error; // Throw to trigger RabbitMQ retry logic
     } else {
-      log.error('Non-retryable error or max retries exceeded, sending to DLQ', {
+      const reason = !isRetryable && !geminiRetryable 
+        ? 'non-retryable error'
+        : messageRetryCount >= maxRetries
+        ? 'max retries exceeded'
+        : 'error category prevents retry';
+      
+      log.error('Error will be sent to DLQ', {
         jobId,
         messageRetryCount,
+        maxRetries,
         errorCode: error.code,
         errorStatus: error.status,
+        errorCategory,
+        errorType: error.name || 'Unknown',
+        reason,
         correlationId,
         messageId,
       });
       // Don't acknowledge - will go to DLQ (aligned with backend)
       throw error;
+    }
+    
+    // End tracing span if enabled (even on error)
+    if (spanId && config.worker.enableTracing) {
+      try {
+        tracing.endSpan(spanId as string, {
+          success: false,
+          processingTime: Date.now() - startTime,
+        });
+      } catch (traceError) {
+        // Ignore tracing errors
+      }
     }
   }
 }
@@ -829,50 +945,109 @@ app.get('/health', (_req: Request, res: Response) => {
 });
 
 // Readiness probe - indicates the service is ready to accept traffic
+// Enhanced with detailed health checks and timeout handling
 app.get('/ready', async (_req: Request, res: Response) => {
   if (isShuttingDown) {
     log.warning('Service is shutting down');
-    return res.status(503).json({
+    res.status(503).json({
       status: 'shutting_down',
       timestamp: new Date().toISOString(),
     });
+    return;
   }
   
   if (!isReady) {
     log.warning('Service is not ready');
-    return res.status(503).json({
+    res.status(503).json({
       status: 'not_ready',
       timestamp: new Date().toISOString(),
     });
+    return;
   }
   
-  // Check all dependencies
-  const checks: Record<string, string> = {};
+  // Check all dependencies with timeout
+  const checks: Record<string, { status: string; latency?: number; error?: string }> = {};
   let allHealthy = true;
+  const healthCheckTimeout = 5000; // 5 second timeout for health checks
 
-  // Check RabbitMQ connection
+  // Check RabbitMQ connection with timeout
   try {
-    const isRabbitMQHealthy = await rabbitMQ.isConnectionHealthy();
-    checks.rabbitmq = isRabbitMQHealthy ? 'ok' : 'failed';
+    const rabbitMQCheckStart = Date.now();
+    const isRabbitMQHealthy = await Promise.race([
+      rabbitMQ.isConnectionHealthy(),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), healthCheckTimeout)),
+    ]);
+    const rabbitMQLatency = Date.now() - rabbitMQCheckStart;
+    checks.rabbitmq = {
+      status: isRabbitMQHealthy ? 'ok' : 'failed',
+      latency: rabbitMQLatency,
+    };
     if (!isRabbitMQHealthy) allHealthy = false;
   } catch (error: any) {
-    checks.rabbitmq = 'failed';
+    checks.rabbitmq = {
+      status: 'failed',
+      error: error.message,
+    };
     allHealthy = false;
   }
 
-  // Check Redis connection
+  // Check Redis connection with timeout
   try {
+    const redisCheckStart = Date.now();
     const { RedisService } = await import('../../src/services/idempotency.js');
-    const isRedisHealthy = await RedisService.isHealthy();
-    checks.redis = isRedisHealthy ? 'ok' : 'failed';
+    const isRedisHealthy = await Promise.race([
+      RedisService.isHealthy(),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), healthCheckTimeout)),
+    ]);
+    const redisLatency = Date.now() - redisCheckStart;
+    checks.redis = {
+      status: isRedisHealthy ? 'ok' : 'failed',
+      latency: redisLatency,
+    };
     if (!isRedisHealthy) allHealthy = false;
   } catch (error: any) {
-    checks.redis = 'failed';
+    checks.redis = {
+      status: 'failed',
+      error: error.message,
+    };
     allHealthy = false;
   }
 
-  checks.consumers = activeConsumers.length > 0 ? 'ok' : 'failed';
+  // Check Gemini API (lightweight check - just verify config exists)
+  try {
+    const geminiApiKey = config.gemini.apiKey;
+    checks.gemini = {
+      status: geminiApiKey && geminiApiKey.length > 0 ? 'ok' : 'failed',
+    };
+    if (!geminiApiKey || geminiApiKey.length === 0) allHealthy = false;
+  } catch (error: any) {
+    checks.gemini = {
+      status: 'failed',
+      error: error.message,
+    };
+    allHealthy = false;
+  }
+
+  checks.consumers = {
+    status: activeConsumers.length > 0 ? 'ok' : 'failed',
+  };
   if (activeConsumers.length === 0) allHealthy = false;
+
+  // Check system resources
+  try {
+    const memUsage = process.memoryUsage();
+    const memUsageMB = memUsage.heapUsed / 1024 / 1024;
+    const memLimitMB = config.worker.maxProcessingTime > 0 ? 512 : 256; // Heuristic
+    checks.memory = {
+      status: memUsageMB < memLimitMB ? 'ok' : 'warning',
+    };
+    if (memUsageMB > memLimitMB * 1.5) allHealthy = false; // Critical threshold
+  } catch (error: any) {
+    checks.memory = {
+      status: 'unknown',
+      error: error.message,
+    };
+  }
 
   if (allHealthy) {
     res.json({
@@ -880,16 +1055,53 @@ app.get('/ready', async (_req: Request, res: Response) => {
       timestamp: new Date().toISOString(),
       checks,
       activeConsumers: activeConsumers.length,
+      uptime: process.uptime(),
     });
     return;
   }
   
   log.warning('Readiness check failed', { checks });
-  return res.status(503).json({
+  res.status(503).json({
     status: 'not_ready',
     timestamp: new Date().toISOString(),
     checks,
+    activeConsumers: activeConsumers.length,
   });
+});
+
+// Tracing endpoint for distributed tracing (if enabled)
+app.get('/traces/:traceId?', async (req: Request, res: Response) => {
+  if (!config.worker.enableTracing) {
+    res.status(404).json({
+      error: 'Tracing is not enabled',
+      timestamp: new Date().toISOString(),
+    });
+    return;
+  }
+
+  try {
+    const { traceId } = req.params;
+    if (traceId) {
+      const summary = tracing.getTraceSummary(traceId);
+      res.json({
+        timestamp: new Date().toISOString(),
+        ...summary,
+      });
+    } else {
+      const spans = tracing.exportSpans();
+      res.json({
+        timestamp: new Date().toISOString(),
+        spans,
+        totalSpans: spans.length,
+      });
+    }
+  } catch (error: any) {
+    log.error('Failed to get traces', { error: error.message });
+    res.status(500).json({
+      error: 'Failed to retrieve traces',
+      timestamp: new Date().toISOString(),
+    });
+  }
 });
 
 // Enhanced metrics endpoint with worker metrics
@@ -958,7 +1170,7 @@ const server = app.listen(config.port, () => {
   });
 });
 
-// Start periodic health check updates
+// Start periodic health check updates with resource monitoring
 function startHealthCheckUpdates(): void {
   if (healthCheckInterval) {
     clearInterval(healthCheckInterval);
@@ -984,6 +1196,39 @@ function startHealthCheckUpdates(): void {
         },
         activeConsumers.length
       );
+
+      // Memory monitoring and cleanup
+      const memUsage = process.memoryUsage();
+      const heapUsedMB = memUsage.heapUsed / 1024 / 1024;
+      const heapTotalMB = memUsage.heapTotal / 1024 / 1024;
+      const heapUsagePercent = (memUsage.heapUsed / memUsage.heapTotal) * 100;
+
+      // Log warning if memory usage is high
+      if (heapUsagePercent > 80) {
+        log.warning('High memory usage detected', {
+          heapUsedMB: Math.round(heapUsedMB),
+          heapTotalMB: Math.round(heapTotalMB),
+          heapUsagePercent: Math.round(heapUsagePercent),
+        });
+      }
+
+      // Clear old tracing spans if memory is high
+      if (heapUsagePercent > 75 && config.worker.enableTracing) {
+        tracing.clearOldSpans(1800000); // Clear spans older than 30 minutes
+      }
+
+      // Force garbage collection hint if available (Node.js with --expose-gc)
+      if (global.gc && heapUsagePercent > 85) {
+        try {
+          global.gc();
+          log.debug('Garbage collection triggered', {
+            heapUsedMB: Math.round(heapUsedMB),
+            heapTotalMB: Math.round(heapTotalMB),
+          });
+        } catch (gcError) {
+          // GC not available or failed
+        }
+      }
     } catch (error: any) {
       log.warning('Health check update failed', { error: error.message });
     }
