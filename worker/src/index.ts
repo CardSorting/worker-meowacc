@@ -1,12 +1,13 @@
 /**
- * Cloud Run Worker Service for Processing AI Jobs
+ * Production-Ready Cloud Run Worker Service for Processing AI Jobs
  * 
- * This worker service processes jobs from RabbitMQ queues using distributed locking
- * for reliable job processing. It's designed to run on Cloud Run with:
- * - Health check endpoints for Cloud Run
- * - Graceful shutdown handling
- * - Structured logging
- * - Automatic reconnection and error recovery
+ * Enhanced with:
+ * - Configuration management with validation
+ * - Enhanced metrics and observability
+ * - Input validation and sanitization
+ * - Improved error handling with circuit breakers
+ * - Better resource management
+ * - Production-grade logging and monitoring
  * 
  * Cloud Run Requirements:
  * - Must listen on PORT environment variable (default 8080)
@@ -24,42 +25,75 @@ import { enhancePrompt } from '../../src/utils/promptEnhancer.js';
 import { analyzeLayout } from '../../src/utils/layoutAnalyzer.js';
 import { GenerateJobPayload } from '../../src/types/prompts.js';
 import * as amqp from 'amqplib';
+import { getConfig, WorkerConfig } from './config.js';
+import { metrics } from './metrics.js';
+import { validateJobMessage, sanitizePrompt, validateAndSanitizeImage } from './validation.js';
+import { extractMessageMetadata, ensureJobExists, verifyRedisUpdate, setLogger } from './alignment.js';
 
-// Initialize Gemini client
+// Load and validate configuration
+let config: WorkerConfig;
+try {
+  config = getConfig();
+} catch (error: any) {
+  console.error('Configuration validation failed:', error.message);
+  process.exit(1);
+}
+
+// Initialize Gemini client with configuration
 const geminiClient = createGeminiClient();
 
 // Express app for health checks (Cloud Run requirement)
 const app = express();
-const PORT = process.env.PORT || 8080;
+app.use(express.json({ limit: '10mb' })); // Limit request size
 
 // Service health state
 let isShuttingDown = false;
 let isReady = false;
 let activeConsumers: string[] = [];
+let healthCheckInterval: NodeJS.Timeout | null = null;
 
-// Structured logging utility
+// Enhanced structured logging utility with log level filtering
 interface LogEntry {
   severity: 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL';
   message: string;
   timestamp: string;
+  service: string;
   [key: string]: any;
 }
 
+const LOG_LEVELS: Record<string, number> = {
+  DEBUG: 0,
+  INFO: 1,
+  WARNING: 2,
+  ERROR: 3,
+  CRITICAL: 4,
+};
+
+const currentLogLevel = LOG_LEVELS[config.monitoring.logLevel] || LOG_LEVELS.INFO;
+
 const log = {
   debug: (message: string, meta?: Record<string, any>) => {
-    writeLog('DEBUG', message, meta);
+    if (currentLogLevel <= LOG_LEVELS.DEBUG) {
+      writeLog('DEBUG', message, meta);
+    }
   },
   info: (message: string, meta?: Record<string, any>) => {
-    writeLog('INFO', message, meta);
+    if (currentLogLevel <= LOG_LEVELS.INFO) {
+      writeLog('INFO', message, meta);
+    }
   },
   warning: (message: string, meta?: Record<string, any>) => {
-    writeLog('WARNING', message, meta);
+    if (currentLogLevel <= LOG_LEVELS.WARNING) {
+      writeLog('WARNING', message, meta);
+    }
   },
   error: (message: string, meta?: Record<string, any>) => {
-    writeLog('ERROR', message, meta);
+    if (currentLogLevel <= LOG_LEVELS.ERROR) {
+      writeLog('ERROR', message, meta);
+    }
   },
   critical: (message: string, meta?: Record<string, any>) => {
-    writeLog('CRITICAL', message, meta);
+    writeLog('CRITICAL', message, meta); // Always log critical
   },
 };
 
@@ -68,6 +102,7 @@ function writeLog(severity: LogEntry['severity'], message: string, meta?: Record
     severity,
     message,
     timestamp: new Date().toISOString(),
+    service: 'meowacc-worker',
     ...(meta && meta),
   };
   
@@ -77,6 +112,7 @@ function writeLog(severity: LogEntry['severity'], message: string, meta?: Record
 
 /**
  * Process image analysis job with Gemini API
+ * Enhanced with validation, metrics, and error handling
  */
 async function processAnalyzeJob(
   message: JobMessage,
@@ -84,10 +120,23 @@ async function processAnalyzeJob(
   jobId: string
 ): Promise<any> {
   const { payload } = message;
+  const startTime = Date.now();
   
+  // Validate and sanitize input
   if (!payload.image) {
     throw new Error('Image is required for analysis');
   }
+
+  // Validate and sanitize image
+  const imageValidation = validateAndSanitizeImage(payload.image);
+  if (!imageValidation.valid) {
+    throw new Error(`Invalid image: ${imageValidation.error}`);
+  }
+
+  // Sanitize prompt if provided
+  const prompt = payload.prompt 
+    ? sanitizePrompt(payload.prompt)
+    : 'Analyze this image and provide a detailed description suitable for image transformation.';
 
   // Update progress: preparing
   await jobStatus.updateProgress(jobId, {
@@ -97,54 +146,73 @@ async function processAnalyzeJob(
   });
 
   const apiStartTime = Date.now();
+  let apiSuccess = false;
+  let apiLatency = 0;
+  let rateLimited = false;
 
-  // Call Gemini API with progress tracking
-  const analysis = await gemini.analyzeImage(
-    payload.image,
-    payload.prompt || 'Analyze this image and provide a detailed description suitable for image transformation.',
-    {
-      onProgress: async (progress) => {
-        // Update progress based on stage
-        let progressPercent = 10;
-        if (progress.stage === 'calling_api') {
-          progressPercent = 30;
-        } else if (progress.stage === 'processing_response') {
-          progressPercent = 70;
-        } else if (progress.stage === 'finalizing') {
-          progressPercent = 90;
-        }
+  try {
+    // Call Gemini API with progress tracking
+    const analysis = await gemini.analyzeImage(
+      imageValidation.sanitized!,
+      prompt,
+      {
+        onProgress: async (progress) => {
+          // Update progress based on stage
+          let progressPercent = 10;
+          if (progress.stage === 'calling_api') {
+            progressPercent = 30;
+          } else if (progress.stage === 'processing_response') {
+            progressPercent = 70;
+          } else if (progress.stage === 'finalizing') {
+            progressPercent = 90;
+          }
 
-        await jobStatus.updateProgress(jobId, {
-          stage: progress.stage as any,
-          progress: progressPercent,
-          message: progress.message,
-        });
-      },
-    }
-  );
+          await jobStatus.updateProgress(jobId, {
+            stage: progress.stage as any,
+            progress: progressPercent,
+            message: progress.message,
+          });
+        },
+      }
+    );
 
-  const apiCallDuration = Date.now() - apiStartTime;
-  await jobStatus.recordApiCallDuration(jobId, apiCallDuration);
+    apiLatency = Date.now() - apiStartTime;
+    apiSuccess = true;
 
-  // Update progress: completed
-  await jobStatus.updateProgress(jobId, {
-    stage: 'finalizing',
-    progress: 100,
-    message: 'Analysis completed',
-  });
+    // Record API metrics
+    metrics.recordApiCall(apiSuccess, apiLatency, rateLimited);
 
-  const result = {
-    analysis,
-    confidence: 0.95,
-    processedAt: new Date().toISOString(),
-    apiCallDuration,
-  };
-  
-  return result;
+    await jobStatus.recordApiCallDuration(jobId, apiLatency);
+
+    // Update progress: completed
+    await jobStatus.updateProgress(jobId, {
+      stage: 'finalizing',
+      progress: 100,
+      message: 'Analysis completed',
+    });
+
+    const processingTime = Date.now() - startTime;
+    metrics.recordJobComplete('analyze', processingTime, true);
+
+    const result = {
+      analysis,
+      confidence: 0.95,
+      processedAt: new Date().toISOString(),
+      apiCallDuration: apiLatency,
+    };
+    
+    return result;
+  } catch (error: any) {
+    apiLatency = Date.now() - apiStartTime;
+    rateLimited = error.code === 'RATE_LIMIT_EXCEEDED' || error.status === 429;
+    metrics.recordApiCall(false, apiLatency, rateLimited);
+    throw error;
+  }
 }
 
 /**
  * Process image generation job with Gemini API
+ * Enhanced with validation, metrics, and error handling
  */
 async function processGenerateJob(
   message: JobMessage,
@@ -152,6 +220,7 @@ async function processGenerateJob(
   jobId: string
 ): Promise<any> {
   const { payload } = message;
+  const startTime = Date.now();
   
   // Validate new payload structure
   const generatePayload = payload as GenerateJobPayload;
@@ -159,9 +228,14 @@ async function processGenerateJob(
     throw new Error('Image is required for generation');
   }
   
-  // Extract raw inputs
+  // Validate and sanitize image
+  const imageValidation = validateAndSanitizeImage(generatePayload.image);
+  if (!imageValidation.valid) {
+    throw new Error(`Invalid image: ${imageValidation.error}`);
+  }
+  
+  // Extract and sanitize raw inputs
   const {
-    image,
     customPrompt,
     logContent,
     mode = 'standard',
@@ -170,16 +244,20 @@ async function processGenerateJob(
     mangaPanelConfig,
   } = generatePayload;
   
+  // Sanitize inputs
+  const sanitizedPrompt = customPrompt ? sanitizePrompt(customPrompt) : undefined;
+  const sanitizedLogContent = logContent ? sanitizePrompt(logContent) : undefined;
+  
   // Perform layout analysis if needed (for infographic mode)
   let layoutAnalysis;
-  if (mode === 'infographic' && logContent) {
-    layoutAnalysis = analyzeLayout(logContent, customPrompt);
+  if (mode === 'infographic' && sanitizedLogContent) {
+    layoutAnalysis = analyzeLayout(sanitizedLogContent, sanitizedPrompt);
   }
   
   // Enhance prompt server-side
   const enhancedPrompt = enhancePrompt({
-    customPrompt,
-    logContent,
+    customPrompt: sanitizedPrompt,
+    logContent: sanitizedLogContent,
     mode,
     variant,
     layoutAnalysis,
@@ -195,49 +273,67 @@ async function processGenerateJob(
   });
 
   const apiStartTime = Date.now();
+  let apiSuccess = false;
+  let apiLatency = 0;
+  let rateLimited = false;
 
-  // Call Gemini API with enhanced prompt
-  const generatedImage = await gemini.generateImage(
-    image,
-    enhancedPrompt,
-    {
-      onProgress: async (progress) => {
-        // Update progress based on stage
-        let progressPercent = 10;
-        if (progress.stage === 'calling_api') {
-          progressPercent = 30;
-        } else if (progress.stage === 'processing_response') {
-          progressPercent = 70;
-        } else if (progress.stage === 'finalizing') {
-          progressPercent = 90;
-        }
+  try {
+    // Call Gemini API with enhanced prompt
+    const generatedImage = await gemini.generateImage(
+      imageValidation.sanitized!,
+      enhancedPrompt,
+      {
+        onProgress: async (progress) => {
+          // Update progress based on stage
+          let progressPercent = 10;
+          if (progress.stage === 'calling_api') {
+            progressPercent = 30;
+          } else if (progress.stage === 'processing_response') {
+            progressPercent = 70;
+          } else if (progress.stage === 'finalizing') {
+            progressPercent = 90;
+          }
 
-        await jobStatus.updateProgress(jobId, {
-          stage: progress.stage as any,
-          progress: progressPercent,
-          message: progress.message,
-        });
-      },
-    }
-  );
+          await jobStatus.updateProgress(jobId, {
+            stage: progress.stage as any,
+            progress: progressPercent,
+            message: progress.message,
+          });
+        },
+      }
+    );
 
-  const apiCallDuration = Date.now() - apiStartTime;
-  await jobStatus.recordApiCallDuration(jobId, apiCallDuration);
+    apiLatency = Date.now() - apiStartTime;
+    apiSuccess = true;
 
-  // Update progress: completed
-  await jobStatus.updateProgress(jobId, {
-    stage: 'finalizing',
-    progress: 100,
-    message: 'Image generation completed',
-  });
+    // Record API metrics
+    metrics.recordApiCall(apiSuccess, apiLatency, rateLimited);
 
-  const result = {
-    image: generatedImage,
-    generatedAt: new Date().toISOString(),
-    apiCallDuration,
-  };
-  
-  return result;
+    await jobStatus.recordApiCallDuration(jobId, apiLatency);
+
+    // Update progress: completed
+    await jobStatus.updateProgress(jobId, {
+      stage: 'finalizing',
+      progress: 100,
+      message: 'Image generation completed',
+    });
+
+    const processingTime = Date.now() - startTime;
+    metrics.recordJobComplete('generate', processingTime, true);
+
+    const result = {
+      image: generatedImage,
+      generatedAt: new Date().toISOString(),
+      apiCallDuration: apiLatency,
+    };
+    
+    return result;
+  } catch (error: any) {
+    apiLatency = Date.now() - apiStartTime;
+    rateLimited = error.code === 'RATE_LIMIT_EXCEEDED' || error.status === 429;
+    metrics.recordApiCall(false, apiLatency, rateLimited);
+    throw error;
+  }
 }
 
 /**
@@ -269,45 +365,103 @@ function isRetryableError(error: any): boolean {
 }
 
 /**
- * Message handler using processWithLock()
- * This is the recommended way to process jobs
+ * Enhanced message handler aligned with backend Redis/RabbitMQ patterns
+ * - Uses processWithLock() for distributed locking (same as backend)
+ * - Verifies Redis updates before completion (aligned with RabbitMQ service)
+ * - Handles missing jobs by creating them (aligned with jobStatus.processWithLock)
+ * - Tracks correlation IDs and message IDs (aligned with backend)
+ * - Uses optimistic locking with version numbers (aligned with jobStatus)
  */
 async function handleJobMessage(
   message: JobMessage,
   rawMessage: amqp.ConsumeMessage
 ): Promise<void> {
   const { jobId, idempotencyKey, correlationId, type, payload } = message;
+  const startTime = Date.now();
+  
+  // Extract message metadata for tracking (aligned with backend)
+  const messageId = rawMessage.properties.messageId || rawMessage.properties.headers?.['x-message-id'];
+  const deliveryTag = rawMessage.fields.deliveryTag;
+
+  // Validate message structure if enabled
+  if (config.security.enableInputValidation) {
+    const validation = validateJobMessage(message);
+    if (!validation.valid) {
+      const error = new Error(`Invalid message: ${validation.errors.join(', ')}`);
+      log.error('Message validation failed', { 
+        jobId, 
+        errors: validation.errors,
+        correlationId,
+        messageId,
+      });
+      metrics.recordError(error, jobId, 'ValidationError', 'INVALID_MESSAGE');
+      throw error;
+    }
+  }
 
   try {
-    // Log correlation ID for tracking
-    if (correlationId) {
-      log.info(`Processing job with correlationId`, { jobId, correlationId });
-    }
+    // Record job start
+    metrics.recordJobStart(type);
+
+    // Log with correlation ID and message ID for tracking (aligned with backend)
+    log.info('Processing job', { 
+      jobId, 
+      correlationId, 
+      messageId,
+      deliveryTag,
+      type,
+    });
 
     // Optional: Check for duplicate using idempotency key
-    // This is an additional safety check
+    // This is an additional safety check (aligned with backend pattern)
     if (idempotencyKey) {
       const duplicate = await isDuplicate(idempotencyKey);
       if (duplicate) {
-        log.info('Duplicate detected, skipping', { jobId, correlationId });
+        log.info('Duplicate detected, skipping', { jobId, correlationId, messageId });
+        metrics.recordJobComplete(type, Date.now() - startTime, true);
         // Message already processed, acknowledge
         return;
       }
     }
 
-    // Process job with distributed lock
-    // This automatically:
-    // 1. Acquires distributed lock
-    // 2. Sets job status to 'processing'
-    // 3. Processes the job
-    // 4. Releases lock on completion or error
-    await jobStatus.processWithLock(jobId, async (job) => {
-      log.info('Lock acquired, processing job', { jobId, correlationId });
+    // Extract message metadata (aligned with backend pattern)
+    const messageMetadata = extractMessageMetadata(message, rawMessage);
+    
+    // Ensure job exists in Redis (aligned with backend ensureJobExists pattern)
+    // This handles cases where RabbitMQ message exists but Redis entry was lost
+    const existingJob = await ensureJobExists(jobId, message, messageMetadata);
+
+    // Process job with distributed lock (aligned with backend processWithLock pattern)
+    // This automatically handles:
+    // - Job creation if missing (aligned with jobStatus.processWithLock)
+    // - Optimistic locking with version numbers (aligned with jobStatus)
+    // - Status updates with verification (aligned with jobStatus)
+    const processingPromise = jobStatus.processWithLock(jobId, async (job) => {
+      log.info('Lock acquired, processing job', { 
+        jobId, 
+        correlationId, 
+        messageId,
+        currentStatus: job.status,
+        version: job.version,
+      });
 
       // Check if job is already completed (idempotent processing)
+      // Aligned with backend: allow idempotent processing
       if (job.status === 'completed') {
-        log.info('Job already completed, skipping', { jobId });
-        return;
+        log.info('Job already completed, skipping', { jobId, correlationId, messageId });
+        return job.result; // Return existing result
+      }
+
+      // Update job metadata if not set (aligned with backend metadata tracking)
+      // Note: ensureJobExists already handles this, but we ensure it here too
+      if (!job.messageId && messageMetadata.messageId) {
+        await jobStatus.update(jobId, { 
+          messageId: messageMetadata.messageId, 
+          deliveryTag: messageMetadata.deliveryTag 
+        });
+      }
+      if (!job.correlationId && messageMetadata.correlationId) {
+        await jobStatus.update(jobId, { correlationId: messageMetadata.correlationId });
       }
 
       // Update progress: queued -> processing
@@ -317,35 +471,101 @@ async function handleJobMessage(
         message: 'Job queued and ready to process',
       });
 
-      // Process based on job type
+      // Process based on job type with timeout
       let result: any;
-      if (type === 'analyze') {
-        result = await processAnalyzeJob(message, geminiClient, jobId);
-      } else if (type === 'generate') {
-        result = await processGenerateJob(message, geminiClient, jobId);
-      } else {
-        throw new Error(`Unknown job type: ${type}`);
+      const processingTimeout = new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('Job processing timeout')), config.worker.maxProcessingTime);
+      });
+
+      try {
+        if (type === 'analyze') {
+          result = await Promise.race([
+            processAnalyzeJob(message, geminiClient, jobId),
+            processingTimeout,
+          ]);
+        } else if (type === 'generate') {
+          result = await Promise.race([
+            processGenerateJob(message, geminiClient, jobId),
+            processingTimeout,
+          ]);
+        } else {
+          throw new Error(`Unknown job type: ${type}`);
+        }
+      } catch (timeoutError: any) {
+        if (timeoutError.message === 'Job processing timeout') {
+          throw new Error(`Job processing exceeded maximum time (${config.worker.maxProcessingTime}ms)`);
+        }
+        throw timeoutError;
       }
 
       // Update job status to completed
+      // Aligned with backend: setStatus ensures Redis update completes
       await jobStatus.setStatus(jobId, 'completed', result);
 
-      // Mark as processed for idempotency
+      // Mark as processed for idempotency (aligned with backend pattern)
       if (idempotencyKey) {
         await markProcessed(idempotencyKey);
       }
 
-      log.info('Job completed successfully', { jobId, correlationId });
+      log.info('Job completed successfully', { 
+        jobId, 
+        correlationId, 
+        messageId,
+        processingTime: `${Date.now() - startTime}ms`,
+      });
+      
+      return result;
+    });
+
+    await processingPromise;
+
+    // Verify Redis update completed (aligned with RabbitMQ service processMessage pattern)
+    // This ensures Redis and RabbitMQ are in sync before acknowledging
+    // Aligned with backend: verify Redis update before acknowledging message
+    const redisUpdateVerified = await verifyRedisUpdate(jobId, 'completed', 500);
+    
+    if (!redisUpdateVerified) {
+      log.warning('Redis update verification incomplete', {
+        jobId,
+        correlationId,
+        messageId,
+        note: 'Job processing completed but Redis status verification timed out',
+      });
+    }
+
+    const processingTime = Date.now() - startTime;
+    metrics.recordJobComplete(type, processingTime, true);
+
+    // Log success with verification status (aligned with backend logging pattern)
+    log.info('Job processing completed', {
+      jobId,
+      correlationId,
+      messageId,
+      processingTime: `${processingTime}ms`,
+      redisUpdateVerified,
     });
 
   } catch (error: any) {
+    const processingTime = Date.now() - startTime;
+    
+    // Record error metrics
+    const errorType = error.name || 'UnknownError';
+    const errorCode = error.code || error.status || 'UNKNOWN';
+    metrics.recordError(error, jobId, errorType, String(errorCode));
+    metrics.recordJobComplete(type, processingTime, false);
+
     log.error('Job processing failed', { 
       jobId, 
       error: error.message,
+      errorType,
+      errorCode,
       correlationId,
+      messageId,
+      processingTime: `${processingTime}ms`,
+      stack: config.monitoring.logLevel === 'DEBUG' ? error.stack : undefined,
     });
 
-    // Update progress to show error
+    // Update progress to show error (aligned with backend error handling)
     await jobStatus.updateProgress(jobId, {
       stage: 'finalizing',
       progress: 0,
@@ -354,13 +574,13 @@ async function handleJobMessage(
       // Ignore progress update errors
     });
 
-    // Increment retry count
+    // Increment retry count (aligned with backend retry pattern)
     const retryCount = await jobStatus.incrementRetryCount(jobId);
 
-    // Determine if error is retryable
+    // Determine if error is retryable (aligned with backend error handling)
     const isRetryable = isRetryableError(error);
     const messageRetryCount = (rawMessage.properties.headers?.['x-retry-count'] || 0) as number;
-    const maxRetries = 3;
+    const maxRetries = config.rabbitMQ.maxRetries;
 
     // Check if error is from Gemini API and has retryable flag
     const geminiRetryable = error.retryable !== false && (
@@ -370,13 +590,16 @@ async function handleJobMessage(
     );
 
     if ((isRetryable || geminiRetryable) && messageRetryCount < maxRetries && retryCount <= maxRetries) {
+      metrics.recordJobRetry();
       log.info('Retryable error, will requeue', { 
         jobId,
         messageRetryCount: messageRetryCount + 1,
         maxRetries,
         jobRetryCount: retryCount,
+        correlationId,
+        messageId,
       });
-      // Don't acknowledge - let RabbitMQ handle requeue
+      // Don't acknowledge - let RabbitMQ handle requeue (aligned with backend)
       throw error; // Throw to trigger RabbitMQ retry logic
     } else {
       log.error('Non-retryable error or max retries exceeded, sending to DLQ', {
@@ -385,32 +608,37 @@ async function handleJobMessage(
         jobRetryCount: retryCount,
         errorCode: error.code,
         errorStatus: error.status,
+        correlationId,
+        messageId,
       });
-      // Don't acknowledge - will go to DLQ
+      // Don't acknowledge - will go to DLQ (aligned with backend)
       throw error;
     }
   }
 }
 
 /**
- * Start worker for analyze queue
+ * Start worker for analyze queue with configuration-based settings
  */
 async function startAnalyzeWorker(): Promise<void> {
-  log.info('Starting analyze worker');
+  log.info('Starting analyze worker', {
+    prefetch: config.rabbitMQ.prefetch.analyze,
+    concurrency: config.rabbitMQ.concurrency.analyze,
+  });
 
   // Connect to RabbitMQ
   await rabbitMQ.connect();
 
-  // Start consuming with optimized configuration
+  // Start consuming with configuration-based settings
   const consumerTag = await rabbitMQ.consume(
     'ai.analyze',
     handleJobMessage,
     {
-      prefetch: 2,        // Process 2 messages concurrently
-      concurrency: 2,     // Match prefetch
-      maxRetries: 3,      // Retry up to 3 times
-      retryDelay: 1000,   // 1 second initial delay
-      retryBackoff: 2,    // Exponential backoff
+      prefetch: config.rabbitMQ.prefetch.analyze,
+      concurrency: config.rabbitMQ.concurrency.analyze,
+      maxRetries: config.rabbitMQ.maxRetries,
+      retryDelay: config.rabbitMQ.retryDelay,
+      retryBackoff: config.rabbitMQ.retryBackoff,
       autoAck: false,     // Manual acknowledgment (recommended)
     }
   );
@@ -420,24 +648,27 @@ async function startAnalyzeWorker(): Promise<void> {
 }
 
 /**
- * Start worker for generate queue
+ * Start worker for generate queue with configuration-based settings
  */
 async function startGenerateWorker(): Promise<void> {
-  log.info('Starting generate worker');
+  log.info('Starting generate worker', {
+    prefetch: config.rabbitMQ.prefetch.generate,
+    concurrency: config.rabbitMQ.concurrency.generate,
+  });
 
   // Connect to RabbitMQ
   await rabbitMQ.connect();
 
-  // Start consuming with optimized configuration
+  // Start consuming with configuration-based settings
   const consumerTag = await rabbitMQ.consume(
     'ai.generate',
     handleJobMessage,
     {
-      prefetch: 1,        // Process 1 message at a time (generation is slower)
-      concurrency: 1,     // Match prefetch
-      maxRetries: 3,      // Retry up to 3 times
-      retryDelay: 2000,   // 2 second initial delay
-      retryBackoff: 2,    // Exponential backoff
+      prefetch: config.rabbitMQ.prefetch.generate,
+      concurrency: config.rabbitMQ.concurrency.generate,
+      maxRetries: config.rabbitMQ.maxRetries,
+      retryDelay: config.rabbitMQ.retryDelay * 2, // Longer delay for generation
+      retryBackoff: config.rabbitMQ.retryBackoff,
       autoAck: false,     // Manual acknowledgment (recommended)
     }
   );
@@ -540,7 +771,7 @@ app.get('/ready', async (_req: Request, res: Response) => {
   });
 });
 
-// Metrics endpoint for monitoring
+// Enhanced metrics endpoint with worker metrics
 app.get('/metrics', async (_req: Request, res: Response) => {
   try {
     const rabbitMQMetrics = rabbitMQ.getComprehensiveMetrics();
@@ -557,8 +788,16 @@ app.get('/metrics', async (_req: Request, res: Response) => {
       rabbitMQ.isConnectionHealthy().catch(() => false),
     ]);
 
+    // Update system metrics
+    metrics.updateSystemMetrics(queueMetrics, activeConsumers.length);
+
+    // Get worker metrics
+    const workerMetrics = config.worker.enableMetrics ? metrics.getMetrics() : null;
+
     res.json({
       timestamp: new Date().toISOString(),
+      service: 'meowacc-worker',
+      version: process.env.npm_package_version || '1.0.0',
       rabbitmq: {
         ...rabbitMQMetrics,
         queues: queueMetrics,
@@ -573,6 +812,7 @@ app.get('/metrics', async (_req: Request, res: Response) => {
         activeConsumers: activeConsumers.length,
         consumers: activeConsumers,
       },
+      ...(workerMetrics && { worker: workerMetrics }),
     });
   } catch (error: any) {
     log.error('Failed to get metrics', { error: error.message });
@@ -584,22 +824,67 @@ app.get('/metrics', async (_req: Request, res: Response) => {
 });
 
 // Start HTTP server for health checks
-const server = app.listen(PORT, () => {
-  log.info('HTTP server started for health checks', { port: PORT });
+const server = app.listen(config.port, () => {
+  log.info('HTTP server started for health checks', { 
+    port: config.port,
+    nodeEnv: config.nodeEnv,
+  });
 });
 
-// Graceful shutdown handler
+// Start periodic health check updates
+function startHealthCheckUpdates(): void {
+  if (healthCheckInterval) {
+    clearInterval(healthCheckInterval);
+  }
+
+  healthCheckInterval = setInterval(async () => {
+    if (isShuttingDown) {
+      return;
+    }
+
+    try {
+      const queueMetrics = await rabbitMQ.getQueueMetrics().catch(() => ({
+        analyze: { depth: 0, consumers: 0 },
+        generate: { depth: 0, consumers: 0 },
+      }));
+
+      metrics.updateSystemMetrics(
+        {
+          analyze: queueMetrics.analyze.depth,
+          generate: queueMetrics.generate.depth,
+        },
+        activeConsumers.length
+      );
+    } catch (error: any) {
+      log.warning('Health check update failed', { error: error.message });
+    }
+  }, config.worker.healthCheckInterval);
+}
+
+// Enhanced graceful shutdown handler with timeout
 const gracefulShutdown = async (signal: string) => {
   log.info(`Received ${signal}, starting graceful shutdown`);
   isShuttingDown = true;
+  
+  // Stop health check updates
+  if (healthCheckInterval) {
+    clearInterval(healthCheckInterval);
+    healthCheckInterval = null;
+  }
   
   // Stop accepting new HTTP requests
   server.close(() => {
     log.info('HTTP server closed');
   });
   
-  // Stop all consumers
+  // Set shutdown timeout
+  const shutdownTimeout = setTimeout(() => {
+    log.critical('Shutdown timeout exceeded, forcing exit');
+    process.exit(1);
+  }, config.worker.shutdownTimeout);
+  
   try {
+    // Stop all consumers
     await rabbitMQ.stopAllConsumers();
     log.info('All consumers stopped');
   } catch (error: any) {
@@ -623,6 +908,7 @@ const gracefulShutdown = async (signal: string) => {
     log.warning('Error closing Redis connection', { error: error.message });
   }
   
+  clearTimeout(shutdownTimeout);
   log.info('Graceful shutdown completed');
   process.exit(0);
 };
@@ -646,11 +932,25 @@ process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
   process.exit(1);
 });
 
+// Initialize alignment utilities with logger
+setLogger(log);
+
 // Start workers after a short delay to allow HTTP server to start
-setTimeout(() => {
-  startWorkers().catch((error) => {
+setTimeout(async () => {
+  try {
+    await startWorkers();
+    startHealthCheckUpdates();
+    log.info('Worker service fully initialized', {
+      config: {
+        port: config.port,
+        nodeEnv: config.nodeEnv,
+        logLevel: config.monitoring.logLevel,
+        enableMetrics: config.worker.enableMetrics,
+      },
+    });
+  } catch (error: any) {
     log.critical('Failed to start workers', { error: error.message });
     process.exit(1);
-  });
+  }
 }, 1000);
 
