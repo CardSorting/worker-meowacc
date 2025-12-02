@@ -1010,13 +1010,45 @@ class RabbitMQService {
       // Process message - handler should update Redis before returning
       await handler(message, msg);
       
-      // Mark that Redis update should have completed
-      // Note: The handler is responsible for updating Redis status
-      // We give a small grace period for any async Redis operations to complete
-      redisUpdateCompleted = true;
-      
-      // Small delay to ensure Redis operations complete (handler should await them, but safety net)
-      await new Promise(resolve => setTimeout(resolve, 50));
+      // Verify Redis update completed by checking job status
+      // This ensures Redis and RabbitMQ are in sync before acknowledging
+      if (jobId !== 'unknown') {
+        try {
+          const { jobStatus } = await import('./jobStatus.js');
+          const job = await jobStatus.get(jobId);
+          
+          // Verify job exists and status is updated (not still pending if processing completed)
+          if (job) {
+            redisUpdateCompleted = true;
+            // If job is still pending after handler completed, wait a bit more
+            if (job.status === 'pending') {
+              await new Promise(resolve => setTimeout(resolve, 100));
+              // Re-check once more
+              const recheckJob = await jobStatus.get(jobId);
+              if (recheckJob && recheckJob.status !== 'pending') {
+                redisUpdateCompleted = true;
+              }
+            }
+          } else {
+            // Job not found in Redis - might be a transient issue
+            // Wait a bit and check again
+            await new Promise(resolve => setTimeout(resolve, 100));
+            const retryJob = await jobStatus.get(jobId);
+            if (retryJob) {
+              redisUpdateCompleted = true;
+            } else {
+              console.warn(`[${jobId}] Job not found in Redis after processing, but acknowledging message`);
+              redisUpdateCompleted = false; // Mark as incomplete but continue
+            }
+          }
+        } catch (redisError: any) {
+          console.warn(`[${jobId}] Failed to verify Redis update:`, redisError.message);
+          // Continue anyway - handler completed successfully
+          redisUpdateCompleted = false;
+        }
+      } else {
+        redisUpdateCompleted = true; // Unknown jobId, assume completed
+      }
 
       // Acknowledge message only after successful processing and Redis updates
       if (!options.autoAck && !options.noAck) {

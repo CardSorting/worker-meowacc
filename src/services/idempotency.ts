@@ -774,6 +774,7 @@ export interface JobMetadata {
   priority: number;
   publishedAt: string;
   queueDepth?: number;
+  deliveryTag?: number; // RabbitMQ delivery tag for message tracking
 }
 
 /**
@@ -791,6 +792,8 @@ export interface AtomicJobCreationResult {
  * 
  * @param compensationCallback - Optional callback to execute if Redis creation fails after RabbitMQ publish
  *                              This allows cleanup of RabbitMQ message if needed
+ * @param maxRetries - Maximum number of retries for transient Redis failures (default: 2)
+ * @param retryDelay - Delay between retries in milliseconds (default: 100)
  */
 export async function createJobAtomically(
   idempotencyKey: string,
@@ -802,6 +805,8 @@ export async function createJobAtomically(
     jobTTL?: number;
     metadataTTL?: number;
     compensationCallback?: (jobId: string) => Promise<void>;
+    maxRetries?: number;
+    retryDelay?: number;
   } = {}
 ): Promise<AtomicJobCreationResult> {
   const redis = RedisService.getInstance();
@@ -822,6 +827,8 @@ export async function createJobAtomically(
     jobTTL = 86400, // 24 hours
     metadataTTL = 3600,
     compensationCallback,
+    maxRetries = 2,
+    retryDelay = 100,
   } = options;
 
   // Use distributed lock to prevent race conditions
@@ -833,67 +840,131 @@ export async function createJobAtomically(
         const jobRedisKey = RedisService.getKey(`job:${jobId}`);
         const metadataRedisKey = RedisService.getKey(`job:metadata:${jobId}`);
 
-      // Prepare job data
-      const jobData = JSON.stringify({
-        jobId,
-        status: 'pending',
-        createdAt: new Date().toISOString(),
-        type: jobType,
-        queuePosition: metadata.queueDepth || 0,
-        correlationId: metadata.correlationId,
-      });
+        // Prepare job data with version for optimistic locking
+        const jobData = JSON.stringify({
+          jobId,
+          status: 'pending',
+          createdAt: new Date().toISOString(),
+          type: jobType,
+          queuePosition: metadata.queueDepth || 0,
+          correlationId: metadata.correlationId,
+          version: 1, // Start with version 1 for optimistic locking
+          messageId: metadata.messageId,
+        });
 
         const metadataData = JSON.stringify(metadata);
 
-        try {
-          const result = await RedisService.executeLuaScript(
-            'atomicJobCreation',
-            [idempotencyRedisKey, jobRedisKey, metadataRedisKey],
-            [
-              jobId,
-              jobData,
-              metadataData,
-              idempotencyTTL,
-              jobTTL,
-              metadataTTL,
-            ]
-          ) as [number, string];
+        // Retry logic for transient Redis failures
+        let lastError: any = null;
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+          try {
+            const result = await RedisService.executeLuaScript(
+              'atomicJobCreation',
+              [idempotencyRedisKey, jobRedisKey, metadataRedisKey],
+              [
+                jobId,
+                jobData,
+                metadataData,
+                idempotencyTTL,
+                jobTTL,
+                metadataTTL,
+              ]
+            ) as [number, string];
 
-          if (result[0] === 0) {
-            // Job already exists - if we have a compensation callback, we might need to clean up
-            // the RabbitMQ message we just published, but only if it's a different jobId
-            if (compensationCallback && result[1] !== jobId) {
+            if (result[0] === 0) {
+              // Job already exists - if we have a compensation callback, we might need to clean up
+              // the RabbitMQ message we just published, but only if it's a different jobId
+              if (compensationCallback && result[1] !== jobId) {
+                try {
+                  await compensationCallback(jobId);
+                } catch (compError) {
+                  console.error('Compensation callback failed for duplicate job:', compError);
+                }
+              }
+              
+              return {
+                created: false,
+                jobId: result[1],
+                existingJobId: result[1],
+              };
+            }
+
+            // Job created successfully - verify it was actually stored
+            // This ensures Redis and RabbitMQ are in sync
+            try {
+              const { jobStatus } = await import('./jobStatus.js');
+              const verifyJob = await jobStatus.get(jobId);
+              if (!verifyJob) {
+                throw new Error('Job creation verification failed - job not found in Redis');
+              }
+            } catch (verifyError: any) {
+              // If verification fails, retry if we have attempts left
+              if (attempt < maxRetries) {
+                console.warn(`Job creation verification failed, retrying (${attempt + 1}/${maxRetries})`, {
+                  jobId,
+                  error: verifyError.message,
+                });
+                await new Promise(resolve => setTimeout(resolve, retryDelay * (attempt + 1)));
+                continue;
+              }
+              throw verifyError;
+            }
+
+            // Job created successfully
+            return {
+              created: true,
+              jobId: result[1],
+            };
+          } catch (error: any) {
+            lastError = error;
+            
+            // Check if error is retryable (transient Redis errors)
+            const isRetryable = 
+              error.message?.includes('ECONNRESET') ||
+              error.message?.includes('ETIMEDOUT') ||
+              error.message?.includes('ECONNREFUSED') ||
+              error.message?.includes('ENOTFOUND') ||
+              error.message?.includes('READONLY') ||
+              error.code === 'ECONNRESET' ||
+              error.code === 'ETIMEDOUT' ||
+              error.code === 'ECONNREFUSED';
+
+            if (isRetryable && attempt < maxRetries) {
+              console.warn(`Transient Redis error during job creation, retrying (${attempt + 1}/${maxRetries})`, {
+                jobId,
+                error: error.message,
+              });
+              await new Promise(resolve => setTimeout(resolve, retryDelay * (attempt + 1)));
+              continue;
+            }
+
+            // Non-retryable error or max retries exceeded
+            console.error('Error in atomic job creation:', error);
+            // If Redis operation fails and we have compensation, try to clean up RabbitMQ
+            if (compensationCallback) {
               try {
                 await compensationCallback(jobId);
               } catch (compError) {
-                console.error('Compensation callback failed for duplicate job:', compError);
+                console.error('Compensation callback failed after Redis error:', compError);
               }
             }
-            
-            return {
-              created: false,
-              jobId: result[1],
-              existingJobId: result[1],
-            };
+            throw error;
           }
+        }
 
-          // Job created successfully
-          return {
-            created: true,
-            jobId: result[1],
-          };
-        } catch (error: any) {
-          console.error('Error in atomic job creation:', error);
-          // If Redis operation fails and we have compensation, try to clean up RabbitMQ
+        // If we exhausted retries, throw last error
+        if (lastError) {
           if (compensationCallback) {
             try {
               await compensationCallback(jobId);
             } catch (compError) {
-              console.error('Compensation callback failed after Redis error:', compError);
+              console.error('Compensation callback failed after max retries:', compError);
             }
           }
-          throw error;
+          throw lastError;
         }
+
+        throw new Error('Unexpected error in job creation retry loop');
       },
       { lockTTL: 5000, timeout: 3000 }
     );
@@ -959,6 +1030,53 @@ export async function storeJobMetadata(
     );
   } catch (error) {
     console.error('Error storing job metadata:', error);
+  }
+}
+
+/**
+ * Track message state between Redis and RabbitMQ
+ * Stores a mapping of messageId -> jobId for better correlation
+ */
+export async function trackMessageState(
+  messageId: string,
+  jobId: string,
+  ttl: number = 3600
+): Promise<void> {
+  const redis = RedisService.getInstance();
+  if (!redis) {
+    return;
+  }
+
+  try {
+    const key = RedisService.getKey(`message:${messageId}`);
+    await RedisService.executeWithCircuitBreaker(
+      () => redis.setex(key, ttl, jobId),
+      'setex'
+    );
+  } catch (error) {
+    console.error('Error tracking message state:', error);
+  }
+}
+
+/**
+ * Get jobId from messageId
+ */
+export async function getJobIdFromMessage(messageId: string): Promise<string | null> {
+  const redis = RedisService.getInstance();
+  if (!redis) {
+    return null;
+  }
+
+  try {
+    const key = RedisService.getKey(`message:${messageId}`);
+    const jobId = await RedisService.executeWithCircuitBreaker(
+      () => redis.get(key),
+      'get'
+    );
+    return jobId;
+  } catch (error) {
+    console.error('Error getting jobId from messageId:', error);
+    return null;
   }
 }
 

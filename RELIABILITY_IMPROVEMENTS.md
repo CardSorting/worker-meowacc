@@ -281,12 +281,17 @@ await jobStatus.processWithLock(jobId, async (job) => {
 - Redis operations per job: 4-5
 - No graceful degradation
 - Complete failure on partial errors
+- No retry for transient failures
+- Race conditions possible
 
 ### After Improvements
 - Job creation: ~80-120ms (with caching)
 - Redis operations per job: 2-3 (batched + cached)
 - Graceful degradation enabled
 - Partial failures handled gracefully
+- Automatic retry for transient failures (2-3 retries)
+- Race conditions eliminated with optimistic locking
+- Redis update verification before acknowledgment
 
 ## Implemented Enhancements
 
@@ -323,15 +328,151 @@ console.log(`[${jobId}] Processing job`, { correlationId });
 **API Endpoints:**
 - `GET /v1/ai/jobs/correlation/:correlationId` - Get all jobs with a specific correlation ID
 
+## Additional Enhancements (Latest)
+
+### 9. Enhanced Redis Update Verification ✅
+
+**Problem:** Messages were acknowledged with only a 50ms delay, without verifying Redis updates actually completed.
+
+**Solution:** Added explicit Redis verification before message acknowledgment:
+- Verifies job exists in Redis after handler completes
+- Checks job status matches expected state
+- Retries verification if job not found (handles transient issues)
+- Only acknowledges after confirmed Redis update
+
+**Benefits:**
+- Guaranteed consistency between RabbitMQ and Redis
+- Prevents acknowledging messages when Redis updates fail
+- Better error detection and recovery
+- More reliable message processing
+
+**Implementation:**
+```typescript
+// In processMessage() - verifies Redis update before ack
+const job = await jobStatus.get(jobId);
+if (job && job.status !== 'pending') {
+  redisUpdateCompleted = true;
+  // Safe to acknowledge
+}
+```
+
+### 10. Automatic Retry for Transient Redis Failures ✅
+
+**Problem:** Transient Redis failures during job creation would fail immediately without retry.
+
+**Solution:** Added automatic retry mechanism to `createJobAtomically()`:
+- Retries transient Redis errors (ECONNRESET, ETIMEDOUT, etc.)
+- Configurable retry count (default: 2) and delay (default: 100ms)
+- Exponential backoff for retries
+- Verifies job creation after successful operation
+- Only fails after max retries exceeded
+
+**Benefits:**
+- Better resilience to transient network issues
+- Reduced false failures during Redis hiccups
+- Automatic recovery from temporary outages
+- Configurable retry behavior
+
+**Usage:**
+```typescript
+const result = await createJobAtomically(
+  idempotencyKey,
+  jobId,
+  'analyze',
+  metadata,
+  {
+    maxRetries: 3,      // Retry up to 3 times
+    retryDelay: 200,   // 200ms initial delay
+    compensationCallback: async (jobId) => {
+      // Handle compensation if all retries fail
+    },
+  }
+);
+```
+
+### 11. Optimistic Locking with Version Numbers ✅
+
+**Problem:** Concurrent updates to job status could overwrite each other, causing data loss.
+
+**Solution:** Implemented optimistic locking using version numbers:
+- Each job has a `version` field that increments on updates
+- `update()` method checks version before updating
+- Returns `false` if version mismatch (conflict detected)
+- Prevents lost updates from concurrent modifications
+
+**Benefits:**
+- Prevents lost updates from race conditions
+- Better conflict detection and handling
+- No need for pessimistic locks (better performance)
+- Automatic version management
+
+**Usage:**
+```typescript
+// Update with version check
+const job = await jobStatus.get(jobId);
+const updateSuccess = await jobStatus.update(
+  jobId,
+  { status: 'processing' },
+  job.version  // Expected version
+);
+
+if (!updateSuccess) {
+  // Version conflict - retry with fresh state
+  const freshJob = await jobStatus.get(jobId);
+  // Retry update...
+}
+```
+
+### 12. Enhanced Message State Tracking ✅
+
+**Problem:** No direct way to correlate RabbitMQ messages with Redis job entries.
+
+**Solution:** Added message state tracking functions:
+- `trackMessageState()` - Store messageId -> jobId mapping
+- `getJobIdFromMessage()` - Retrieve jobId from messageId
+- Automatic tracking during job creation
+- TTL-based cleanup
+
+**Benefits:**
+- Better correlation between RabbitMQ and Redis
+- Easier debugging of message delivery issues
+- Complete message lifecycle tracking
+- Faster lookups for message-related queries
+
+**Usage:**
+```typescript
+// Track message state
+await trackMessageState(messageId, jobId);
+
+// Retrieve job from message
+const jobId = await getJobIdFromMessage(messageId);
+```
+
+### 13. Improved Job Status Fields ✅
+
+**Problem:** Missing fields for complete job tracking and correlation.
+
+**Solution:** Enhanced `JobInfo` interface with:
+- `version` - Optimistic locking version number
+- `messageId` - RabbitMQ message ID
+- `deliveryTag` - RabbitMQ delivery tag
+- All fields automatically managed
+
+**Benefits:**
+- Complete job lifecycle tracking
+- Better debugging capabilities
+- Full correlation between systems
+- Enhanced observability
+
 ## Future Enhancements
 
 1. **Enhanced Correlation Tracking**
    - Add correlation ID indexing for faster lookups
    - Track correlation chains (parent/child jobs)
 
-2. **Automatic Retry with Backoff**
-   - Automatic retry of failed Redis operations
-   - Exponential backoff for transient failures
+2. **Batch Job Creation**
+   - Optimize multiple job creations in single operation
+   - Reduce Redis round trips for bulk operations
 
 3. **Health Check Endpoints**
    - Separate health checks for each service

@@ -13,6 +13,9 @@ export interface JobInfo {
   queuePosition?: number;
   type?: 'analyze' | 'generate';
   correlationId?: string; // Correlation ID for tracking across systems
+  version?: number; // Optimistic locking version number
+  messageId?: string; // RabbitMQ message ID for correlation
+  deliveryTag?: number; // RabbitMQ delivery tag for tracking
 }
 
 // TTL for job status (24 hours)
@@ -51,13 +54,22 @@ export const jobStatus = {
   /**
    * Create a new job status entry
    */
-  async create(jobId: string, type?: 'analyze' | 'generate', correlationId?: string): Promise<JobInfo> {
+  async create(
+    jobId: string, 
+    type?: 'analyze' | 'generate', 
+    correlationId?: string,
+    messageId?: string,
+    deliveryTag?: number
+  ): Promise<JobInfo> {
     const job: JobInfo = {
       jobId,
       status: 'pending',
       createdAt: new Date().toISOString(),
       type,
       correlationId,
+      version: 1, // Start with version 1 for optimistic locking
+      messageId,
+      deliveryTag,
     };
     
     await saveJob(job);
@@ -94,13 +106,26 @@ export const jobStatus = {
 
   /**
    * Update job with partial updates
+   * Uses optimistic locking with version numbers to prevent conflicts
    */
-  async update(jobId: string, updates: Partial<JobInfo>): Promise<void> {
+  async update(jobId: string, updates: Partial<JobInfo>, expectedVersion?: number): Promise<boolean> {
     const job = await this.get(jobId);
     if (job) {
-      Object.assign(job, updates);
+      // Optimistic locking: check version if provided
+      if (expectedVersion !== undefined && job.version !== undefined) {
+        if (job.version !== expectedVersion) {
+          console.warn(`Job ${jobId} version mismatch: expected ${expectedVersion}, got ${job.version}`);
+          return false; // Conflict detected
+        }
+      }
+      
+      // Increment version for optimistic locking
+      const newVersion = (job.version || 1) + 1;
+      Object.assign(job, updates, { version: newVersion });
       await saveJob(job);
+      return true;
     }
+    return false;
   },
 
   /**
@@ -257,6 +282,7 @@ export const jobStatus = {
           // If job doesn't exist in Redis, create it as pending
           // This handles cases where RabbitMQ message exists but Redis entry was lost
           console.warn(`Job ${jobId} not found in Redis, creating as pending`);
+          // Try to extract message metadata if available
           await this.create(jobId);
           const newJob = await this.get(jobId);
           if (!newJob) {
@@ -278,7 +304,19 @@ export const jobStatus = {
         }
 
         // Update to processing - ensure this completes before proceeding
-        await this.setStatus(jobId, 'processing');
+        // Use optimistic locking to prevent conflicts
+        const currentVersion = job.version || 1;
+        const updateSuccess = await this.update(jobId, { status: 'processing', startedAt: new Date().toISOString() }, currentVersion);
+        if (!updateSuccess) {
+          // Version conflict - retry by getting fresh job state
+          const freshJob = await this.get(jobId);
+          if (freshJob && freshJob.status === 'processing') {
+            // Already processing, might be another worker - check if we should proceed
+            console.warn(`Job ${jobId} already in processing state, may be duplicate`);
+          } else {
+            throw new Error(`Failed to update job ${jobId} to processing status (version conflict)`);
+          }
+        }
         
         // Verify the update was successful
         const updatedJob = await this.get(jobId);
@@ -302,8 +340,28 @@ export const jobStatus = {
           return result;
         } catch (error: any) {
           // Update to failed on error - ensure this completes
+          // Use optimistic locking to prevent conflicts
           try {
-            await this.setStatus(jobId, 'failed', undefined, error.message);
+            const currentJob = await this.get(jobId);
+            if (currentJob) {
+              const currentVersion = currentJob.version || 1;
+              const updateSuccess = await this.update(
+                jobId, 
+                { 
+                  status: 'failed', 
+                  completedAt: new Date().toISOString(),
+                  error: error.message 
+                }, 
+                currentVersion
+              );
+              if (!updateSuccess) {
+                // Version conflict - try once more without version check
+                await this.setStatus(jobId, 'failed', undefined, error.message);
+              }
+            } else {
+              await this.setStatus(jobId, 'failed', undefined, error.message);
+            }
+            
             // Verify update
             const failedJob = await this.get(jobId);
             if (failedJob && failedJob.status !== 'failed') {
