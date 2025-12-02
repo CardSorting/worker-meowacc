@@ -508,10 +508,20 @@ if (process.env.REDIS_URL) {
 }
 
 /**
- * Generate idempotency key from image and optional prompt
+ * Generate idempotency key from image and optional inputs
  */
-export function generateIdempotencyKey(image: string, prompt?: string): string {
-  const content = prompt ? `${image}:${prompt}` : image;
+export function generateIdempotencyKey(
+  image: string, 
+  customPrompt?: string, 
+  logContent?: string, 
+  mode?: string
+): string {
+  const content = [
+    image,
+    customPrompt || '',
+    logContent || '',
+    mode || 'standard',
+  ].join('|');
   return crypto.createHash('sha256').update(content).digest('hex');
 }
 

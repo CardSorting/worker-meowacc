@@ -20,6 +20,9 @@ import { rabbitMQ, JobMessage } from '../../src/services/rabbitmq.js';
 import { jobStatus } from '../../src/services/jobStatus.js';
 import { isDuplicate, markProcessed } from '../../src/services/idempotency.js';
 import { createGeminiClient, GeminiClient } from '../../src/services/geminiClient.js';
+import { enhancePrompt } from '../../src/utils/promptEnhancer.js';
+import { analyzeLayout } from '../../src/utils/layoutAnalyzer.js';
+import { GenerateJobPayload } from '../../src/types/prompts.js';
 import * as amqp from 'amqplib';
 
 // Initialize Gemini client
@@ -150,9 +153,39 @@ async function processGenerateJob(
 ): Promise<any> {
   const { payload } = message;
   
-  if (!payload.image || !payload.prompt) {
-    throw new Error('Image and prompt are required for generation');
+  // Validate new payload structure
+  const generatePayload = payload as GenerateJobPayload;
+  if (!generatePayload.image) {
+    throw new Error('Image is required for generation');
   }
+  
+  // Extract raw inputs
+  const {
+    image,
+    customPrompt,
+    logContent,
+    mode = 'standard',
+    variant,
+    intensity,
+    mangaPanelConfig,
+  } = generatePayload;
+  
+  // Perform layout analysis if needed (for infographic mode)
+  let layoutAnalysis;
+  if (mode === 'infographic' && logContent) {
+    layoutAnalysis = analyzeLayout(logContent, customPrompt);
+  }
+  
+  // Enhance prompt server-side
+  const enhancedPrompt = enhancePrompt({
+    customPrompt,
+    logContent,
+    mode,
+    variant,
+    layoutAnalysis,
+    mangaPanelConfig,
+    intensity,
+  });
 
   // Update progress: preparing
   await jobStatus.updateProgress(jobId, {
@@ -163,10 +196,10 @@ async function processGenerateJob(
 
   const apiStartTime = Date.now();
 
-  // Call Gemini API with progress tracking
+  // Call Gemini API with enhanced prompt
   const generatedImage = await gemini.generateImage(
-    payload.image,
-    payload.prompt,
+    image,
+    enhancedPrompt,
     {
       onProgress: async (progress) => {
         // Update progress based on stage

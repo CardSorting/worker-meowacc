@@ -26,6 +26,7 @@ import {
   getExistingJobId,
   createJobAtomically,
 } from './services/idempotency.js';
+import { GenerateJobPayload, ModeType } from './types/prompts.js';
 
 // Types
 interface LogEntry {
@@ -779,16 +780,32 @@ app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFuncti
   const requestId = (req as any).requestId;
 
   try {
-    const { image, prompt, mode, variant, intensity, mangaPanelConfig } = req.body;
-    if (!image || !prompt) {
-      const err: AppError = new Error('Image and prompt are required');
+    const payload: GenerateJobPayload = req.body;
+    const { image, customPrompt, logContent, mode, variant, intensity, mangaPanelConfig } = payload;
+    
+    // Validate required fields
+    if (!image) {
+      const err: AppError = new Error('Image is required');
       err.statusCode = 400;
-      err.code = 'MISSING_REQUIRED_FIELDS';
+      err.code = 'MISSING_IMAGE';
+      return next(err);
+    }
+    
+    // Validate mode if provided
+    if (mode && !['standard', 'infographic', 'manga-panel', 'meme'].includes(mode)) {
+      const err: AppError = new Error(`Invalid mode: ${mode}`);
+      err.statusCode = 400;
+      err.code = 'INVALID_MODE';
       return next(err);
     }
 
-    // Generate idempotency key
-    const idempotencyKey = generateIdempotencyKey(image, prompt);
+    // Generate idempotency key from image + inputs
+    const idempotencyKey = generateIdempotencyKey(
+      image, 
+      customPrompt || '', 
+      logContent || '', 
+      mode || 'standard'
+    );
 
     // Check service availability for graceful degradation
     const { RedisService } = await import('./services/idempotency.js');
@@ -835,17 +852,10 @@ app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFuncti
     // Use requestId as correlationId for tracking across systems
     const correlationId = requestId;
 
-    // Publish job to queue first
+    // Publish job to queue first with new payload structure
     const jobId = await rabbitMQ.publishJob(
       'ai.generate',
-      {
-        image,
-        prompt,
-        mode,
-        variant,
-        intensity,
-        mangaPanelConfig,
-      },
+      payload, // Send full GenerateJobPayload
       10, // High priority
       idempotencyKey,
       correlationId
