@@ -24,7 +24,7 @@ import { jobStatus } from './services/jobStatus.js';
 import {
   generateIdempotencyKey,
   getExistingJobId,
-  storeIdempotencyKey,
+  createJobAtomically,
 } from './services/idempotency.js';
 
 // Types
@@ -294,7 +294,7 @@ app.get('/ready', async (_req: Request, res: Response) => {
     });
   }
   
-  // Check all dependencies
+  // Check all dependencies with synchronized health checks
   const checks: Record<string, string> = {};
   let allHealthy = true;
 
@@ -328,6 +328,16 @@ app.get('/ready', async (_req: Request, res: Response) => {
     allHealthy = false;
   }
 
+  // Additional check: Ensure both Redis and RabbitMQ are available for job operations
+  // This helps catch scenarios where one is up but the other is down
+  if (checks.redis === 'ok' && checks.rabbitmq === 'ok') {
+    checks.workflow = 'ok';
+  } else if (checks.redis === 'failed' || checks.rabbitmq === 'failed') {
+    checks.workflow = 'degraded';
+    // Don't fail readiness if only one is down - allow graceful degradation
+    // But mark workflow as degraded
+  }
+
   if (allHealthy) {
     res.json({
       status: 'ready',
@@ -338,7 +348,7 @@ app.get('/ready', async (_req: Request, res: Response) => {
   }
   
   log.warning('Readiness check failed', { checks }, requestId);
-  res.status(503).json({
+  return res.status(503).json({
     status: 'not_ready',
     timestamp: new Date().toISOString(),
     checks,
@@ -358,15 +368,34 @@ app.get('/metrics', async (_req: Request, res: Response) => {
     const redisMetrics = RedisService.getMetrics();
     const redisConnectionInfo = await RedisService.getConnectionInfo().catch(() => null);
 
+    // Check health status
+    const [redisHealthy, rabbitMQHealthy] = await Promise.all([
+      RedisService.isHealthy().catch(() => false),
+      rabbitMQ.isConnectionHealthy().catch(() => false),
+    ]);
+
+    // Calculate workflow health
+    const workflowHealth = {
+      status: redisHealthy && rabbitMQHealthy ? 'healthy' : 
+               (redisHealthy || rabbitMQHealthy) ? 'degraded' : 'unhealthy',
+      redisAvailable: redisHealthy,
+      rabbitMQAvailable: rabbitMQHealthy,
+      canProcessJobs: rabbitMQHealthy, // Jobs can be processed even if Redis is down
+      canTrackJobs: redisHealthy && rabbitMQHealthy, // Full tracking requires both
+    };
+
     res.json({
       timestamp: new Date().toISOString(),
+      workflow: workflowHealth,
       rabbitmq: {
         ...rabbitMQMetrics,
         queues: queueMetrics,
+        healthy: rabbitMQHealthy,
       },
       redis: {
         ...redisMetrics,
         connection: redisConnectionInfo,
+        healthy: redisHealthy,
       },
     });
   } catch (error: any) {
@@ -609,15 +638,116 @@ app.post('/v1/ai/analyze', async (req: Request, res: Response, next: NextFunctio
     // Generate idempotency key
     const idempotencyKey = generateIdempotencyKey(image);
 
-    // Check for existing job
-    const existingJobId = await getExistingJobId(idempotencyKey);
-    if (existingJobId) {
-      const existingJob = await jobStatus.get(existingJobId);
-      if (existingJob && existingJob.status !== 'failed') {
-        log.info('Returning existing analysis job', { jobId: existingJobId }, requestId);
-        const queueDepth = await rabbitMQ.getQueueDepth('ai.analyze');
+    // Check service availability for graceful degradation
+    const { RedisService } = await import('./services/idempotency.js');
+    const isRedisAvailable = await RedisService.isHealthy().catch(() => false);
+    const isRabbitMQAvailable = await rabbitMQ.isConnectionHealthy().catch(() => false);
+
+    if (!isRabbitMQAvailable) {
+      const err: AppError = new Error('Job queue is temporarily unavailable');
+      err.statusCode = 503;
+      err.code = 'QUEUE_UNAVAILABLE';
+      return next(err);
+    }
+
+    // Check for existing job (quick check before atomic creation)
+    // Only if Redis is available
+    let existingJobId: string | null = null;
+    if (isRedisAvailable) {
+      try {
+        existingJobId = await getExistingJobId(idempotencyKey);
+        if (existingJobId) {
+          const existingJob = await jobStatus.get(existingJobId);
+          if (existingJob && existingJob.status !== 'failed') {
+            log.info('Returning existing analysis job', { jobId: existingJobId }, requestId);
+            const queueDepth = await rabbitMQ.getQueueDepth('ai.analyze');
+            return res.json({
+              jobId: existingJobId,
+              status: existingJob.status,
+              estimatedWait: queueDepth * 30,
+              queuePosition: queueDepth,
+            });
+          }
+        }
+      } catch (error: any) {
+        log.warning('Redis check failed, continuing without idempotency', { error: error.message }, requestId);
+        // Continue without idempotency check - graceful degradation
+      }
+    } else {
+      log.warning('Redis unavailable, proceeding without idempotency check', {}, requestId);
+    }
+
+    // Get queue depth before publishing (for metadata)
+    const queueDepth = await rabbitMQ.getQueueDepth('ai.analyze');
+
+    // Use requestId as correlationId for tracking across systems
+    const correlationId = requestId;
+
+    // Publish job to queue first
+    // Note: If Redis creation fails, we can't easily remove the message from RabbitMQ
+    // but the message will be processed and the worker will handle it gracefully
+    const jobId = await rabbitMQ.publishJob('ai.analyze', { image }, 10, idempotencyKey, correlationId);
+
+    // Atomically create job with idempotency check, job status, and metadata
+    // Only if Redis is available
+    let creationResult: { created: boolean; jobId: string; existingJobId?: string };
+    
+    if (isRedisAvailable) {
+      try {
+        creationResult = await createJobAtomically(
+          idempotencyKey,
+          jobId,
+          'analyze',
+          {
+            queue: 'ai.analyze',
+            correlationId,
+            priority: 10,
+            publishedAt: new Date().toISOString(),
+            queueDepth,
+          },
+          {
+            // Compensation: If Redis fails, log the orphaned message
+            // The message will still be processed by workers, but we log it for monitoring
+            compensationCallback: async (failedJobId: string) => {
+              log.warning('Redis job creation failed after RabbitMQ publish', {
+                jobId: failedJobId,
+                idempotencyKey,
+                action: 'message_will_be_processed_but_not_tracked',
+              }, requestId);
+              // Note: We can't easily remove the message from RabbitMQ queue
+              // Workers will process it and handle gracefully
+            },
+          }
+        );
+      } catch (error: any) {
+        log.warning('Failed to create job in Redis, but message published to queue', {
+          jobId,
+          error: error.message,
+          action: 'message_will_be_processed_but_not_tracked',
+        }, requestId);
+        // Graceful degradation: job is in queue, but not tracked in Redis
+        // Workers can still process it, but status tracking won't work
+        creationResult = { created: false, jobId };
+      }
+    } else {
+      // Redis unavailable - job is published but not tracked
+      log.warning('Redis unavailable, job published to queue without tracking', {
+        jobId,
+        idempotencyKey,
+      }, requestId);
+      creationResult = { created: false, jobId };
+    }
+
+    // If job already existed (race condition handled), return existing job
+    if (!creationResult.created && creationResult.existingJobId) {
+      const existingJob = await jobStatus.get(creationResult.existingJobId);
+      if (existingJob) {
+        log.info('Job already exists (race condition handled)', {
+          jobId: creationResult.existingJobId,
+          newJobId: jobId,
+        }, requestId);
         return res.json({
-          jobId: existingJobId,
+          jobId: creationResult.existingJobId,
           status: existingJob.status,
           estimatedWait: queueDepth * 30,
           queuePosition: queueDepth,
@@ -625,18 +755,12 @@ app.post('/v1/ai/analyze', async (req: Request, res: Response, next: NextFunctio
       }
     }
 
-    // Publish job to queue
-    const jobId = await rabbitMQ.publishJob('ai.analyze', { image }, 10, idempotencyKey);
-
-    // Store idempotency key
-    await storeIdempotencyKey(idempotencyKey, jobId);
-
-    // Create job status
-    await jobStatus.create(jobId, 'analyze');
-    const queueDepth = await rabbitMQ.getQueueDepth('ai.analyze');
-    await jobStatus.update(jobId, { queuePosition: queueDepth });
-
-    log.info('Analysis job created', { jobId, queueDepth, idempotencyKey }, requestId);
+    log.info('Analysis job created atomically', { 
+      jobId, 
+      queueDepth, 
+      idempotencyKey,
+      correlationId,
+    }, requestId);
 
     res.status(202).json({
       jobId,
@@ -666,23 +790,52 @@ app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFuncti
     // Generate idempotency key
     const idempotencyKey = generateIdempotencyKey(image, prompt);
 
-    // Check for existing job
-    const existingJobId = await getExistingJobId(idempotencyKey);
-    if (existingJobId) {
-      const existingJob = await jobStatus.get(existingJobId);
-      if (existingJob && existingJob.status !== 'failed') {
-        log.info('Returning existing generation job', { jobId: existingJobId }, requestId);
-        const queueDepth = await rabbitMQ.getQueueDepth('ai.generate');
-        return res.json({
-          jobId: existingJobId,
-          status: existingJob.status,
-          estimatedWait: queueDepth * 45,
-          queuePosition: queueDepth,
-        });
-      }
+    // Check service availability for graceful degradation
+    const { RedisService } = await import('./services/idempotency.js');
+    const isRedisAvailable = await RedisService.isHealthy().catch(() => false);
+    const isRabbitMQAvailable = await rabbitMQ.isConnectionHealthy().catch(() => false);
+
+    if (!isRabbitMQAvailable) {
+      const err: AppError = new Error('Job queue is temporarily unavailable');
+      err.statusCode = 503;
+      err.code = 'QUEUE_UNAVAILABLE';
+      return next(err);
     }
 
-    // Publish job to queue
+    // Check for existing job (quick check before atomic creation)
+    // Only if Redis is available
+    let existingJobId: string | null = null;
+    if (isRedisAvailable) {
+      try {
+        existingJobId = await getExistingJobId(idempotencyKey);
+        if (existingJobId) {
+          const existingJob = await jobStatus.get(existingJobId);
+          if (existingJob && existingJob.status !== 'failed') {
+            log.info('Returning existing generation job', { jobId: existingJobId }, requestId);
+            const queueDepth = await rabbitMQ.getQueueDepth('ai.generate');
+            return res.json({
+              jobId: existingJobId,
+              status: existingJob.status,
+              estimatedWait: queueDepth * 45,
+              queuePosition: queueDepth,
+            });
+          }
+        }
+      } catch (error: any) {
+        log.warning('Redis check failed, continuing without idempotency', { error: error.message }, requestId);
+        // Continue without idempotency check - graceful degradation
+      }
+    } else {
+      log.warning('Redis unavailable, proceeding without idempotency check', {}, requestId);
+    }
+
+    // Get queue depth before publishing (for metadata)
+    const queueDepth = await rabbitMQ.getQueueDepth('ai.generate');
+
+    // Use requestId as correlationId for tracking across systems
+    const correlationId = requestId;
+
+    // Publish job to queue first
     const jobId = await rabbitMQ.publishJob(
       'ai.generate',
       {
@@ -694,18 +847,79 @@ app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFuncti
         mangaPanelConfig,
       },
       10, // High priority
-      idempotencyKey
+      idempotencyKey,
+      correlationId
     );
 
-    // Store idempotency key
-    await storeIdempotencyKey(idempotencyKey, jobId);
+    // Atomically create job with idempotency check, job status, and metadata
+    // Only if Redis is available
+    let creationResult: { created: boolean; jobId: string; existingJobId?: string };
+    
+    if (isRedisAvailable) {
+      try {
+        creationResult = await createJobAtomically(
+          idempotencyKey,
+          jobId,
+          'generate',
+          {
+            queue: 'ai.generate',
+            correlationId,
+            priority: 10,
+            publishedAt: new Date().toISOString(),
+            queueDepth,
+          },
+          {
+            // Compensation: If Redis fails, log the orphaned message
+            compensationCallback: async (failedJobId: string) => {
+              log.warning('Redis job creation failed after RabbitMQ publish', {
+                jobId: failedJobId,
+                idempotencyKey,
+                action: 'message_will_be_processed_but_not_tracked',
+              }, requestId);
+            },
+          }
+        );
+      } catch (error: any) {
+        log.warning('Failed to create job in Redis, but message published to queue', {
+          jobId,
+          error: error.message,
+          action: 'message_will_be_processed_but_not_tracked',
+        }, requestId);
+        // Graceful degradation: job is in queue, but not tracked in Redis
+        creationResult = { created: false, jobId };
+      }
+    } else {
+      // Redis unavailable - job is published but not tracked
+      log.warning('Redis unavailable, job published to queue without tracking', {
+        jobId,
+        idempotencyKey,
+      }, requestId);
+      creationResult = { created: false, jobId };
+    }
 
-    // Create job status
-    await jobStatus.create(jobId, 'generate');
-    const queueDepth = await rabbitMQ.getQueueDepth('ai.generate');
-    await jobStatus.update(jobId, { queuePosition: queueDepth });
+    // If job already existed (race condition handled), return existing job
+    if (!creationResult.created && creationResult.existingJobId) {
+      const existingJob = await jobStatus.get(creationResult.existingJobId);
+      if (existingJob) {
+        log.info('Job already exists (race condition handled)', {
+          jobId: creationResult.existingJobId,
+          newJobId: jobId,
+        }, requestId);
+        return res.json({
+          jobId: creationResult.existingJobId,
+          status: existingJob.status,
+          estimatedWait: queueDepth * 45,
+          queuePosition: queueDepth,
+        });
+      }
+    }
 
-    log.info('Generation job created', { jobId, queueDepth, idempotencyKey }, requestId);
+    log.info('Generation job created atomically', { 
+      jobId, 
+      queueDepth, 
+      idempotencyKey,
+      correlationId,
+    }, requestId);
 
     res.status(202).json({
       jobId,
@@ -745,6 +959,33 @@ app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunc
     res.json(job);
   } catch (error: any) {
     log.error('Failed to get job status', { jobId, error: error.message }, requestId);
+    next(error);
+  }
+});
+
+// GET /v1/ai/jobs/correlation/:correlationId - Get all jobs by correlation ID
+app.get('/v1/ai/jobs/correlation/:correlationId', async (req: Request, res: Response, next: NextFunction) => {
+  const { correlationId } = req.params;
+  const requestId = (req as any).requestId;
+
+  try {
+    const jobs = await jobStatus.getByCorrelationId(correlationId);
+
+    log.info('Retrieved jobs by correlation ID', {
+      correlationId,
+      jobCount: jobs.length,
+    }, requestId);
+
+    res.json({
+      correlationId,
+      jobs,
+      count: jobs.length,
+    });
+  } catch (error: any) {
+    log.error('Failed to get jobs by correlation ID', {
+      correlationId,
+      error: error.message,
+    }, requestId);
     next(error);
   }
 });

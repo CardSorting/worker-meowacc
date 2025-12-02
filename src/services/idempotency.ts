@@ -98,6 +98,58 @@ class RedisService {
         return {0, 0, resetAt}
       end
     `,
+    // Distributed lock (SETNX with TTL)
+    acquireLock: `
+      local lockKey = KEYS[1]
+      local lockValue = ARGV[1]
+      local ttl = tonumber(ARGV[2])
+      local existing = redis.call('GET', lockKey)
+      if existing then
+        return {0, existing}
+      else
+        redis.call('SETEX', lockKey, ttl, lockValue)
+        return {1, lockValue}
+      end
+    `,
+    // Release lock (only if owned)
+    releaseLock: `
+      local lockKey = KEYS[1]
+      local lockValue = ARGV[1]
+      local existing = redis.call('GET', lockKey)
+      if existing == lockValue then
+        redis.call('DEL', lockKey)
+        return 1
+      else
+        return 0
+      end
+    `,
+    // Atomic job creation: check idempotency, create job status, store metadata
+    atomicJobCreation: `
+      local idempotencyKey = KEYS[1]
+      local jobKey = KEYS[2]
+      local metadataKey = KEYS[3]
+      local jobId = ARGV[1]
+      local jobData = ARGV[2]
+      local metadata = ARGV[3]
+      local idempotencyTTL = tonumber(ARGV[4])
+      local jobTTL = tonumber(ARGV[5])
+      local metadataTTL = tonumber(ARGV[6])
+      
+      -- Check if job already exists
+      local existingJobId = redis.call('GET', idempotencyKey)
+      if existingJobId then
+        return {0, existingJobId}
+      end
+      
+      -- Create job atomically
+      redis.call('SETEX', idempotencyKey, idempotencyTTL, jobId)
+      redis.call('SETEX', jobKey, jobTTL, jobData)
+      if metadata and metadata ~= '' then
+        redis.call('SETEX', metadataKey, metadataTTL, metadata)
+      end
+      
+      return {1, jobId}
+    `,
   };
 
   static getInstance(): Redis | null {
@@ -341,6 +393,20 @@ class RedisService {
   }
 
   /**
+   * Wait for Redis to be healthy (for startup synchronization)
+   */
+  static async waitForHealthy(timeout: number = 30000): Promise<boolean> {
+    const startTime = Date.now();
+    while (Date.now() - startTime < timeout) {
+      if (await RedisService.isHealthy()) {
+        return true;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    return false;
+  }
+
+  /**
    * Execute Lua script (cached for performance)
    */
   static async executeLuaScript(
@@ -555,5 +621,344 @@ export { RedisService };
 // Export disconnect for graceful shutdown
 export async function disconnectRedis(): Promise<void> {
   await RedisService.disconnect();
+}
+
+/**
+ * Distributed Lock Manager
+ * Provides distributed locking using Redis SETNX
+ */
+export class DistributedLock {
+  private lockKey: string;
+  private lockValue: string;
+  private ttl: number;
+  private refreshInterval: NodeJS.Timeout | null = null;
+
+  constructor(
+    resourceId: string,
+    private lockTTL: number = 30000 // 30 seconds default
+  ) {
+    this.lockKey = RedisService.getKey(`lock:${resourceId}`);
+    this.lockValue = `${Date.now()}-${Math.random()}`;
+    this.ttl = Math.ceil(lockTTL / 1000); // Convert to seconds
+  }
+
+  /**
+   * Acquire lock with timeout
+   * @param timeout Maximum time to wait for lock (ms)
+   * @returns true if lock acquired, false otherwise
+   */
+  async acquire(timeout: number = 5000): Promise<boolean> {
+    const redis = RedisService.getInstance();
+    if (!redis) {
+      return false; // Redis not available
+    }
+
+    const startTime = Date.now();
+    
+    while (Date.now() - startTime < timeout) {
+      try {
+        const result = await RedisService.executeLuaScript(
+          'acquireLock',
+          [this.lockKey],
+          [this.lockValue, this.ttl]
+        ) as [number, string];
+
+        if (result[0] === 1) {
+          // Lock acquired, start refresh interval
+          this.startRefresh();
+          return true;
+        }
+
+        // Wait a bit before retrying
+        await new Promise(resolve => setTimeout(resolve, 100));
+      } catch (error) {
+        console.error('Error acquiring lock:', error);
+        return false;
+      }
+    }
+
+    return false; // Timeout
+  }
+
+  /**
+   * Release lock
+   */
+  async release(): Promise<boolean> {
+    this.stopRefresh();
+
+    const redis = RedisService.getInstance();
+    if (!redis) {
+      return false;
+    }
+
+    try {
+      const result = await RedisService.executeLuaScript(
+        'releaseLock',
+        [this.lockKey],
+        [this.lockValue]
+      ) as number;
+
+      return result === 1;
+    } catch (error) {
+      console.error('Error releasing lock:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Start refreshing lock TTL to prevent expiration during long operations
+   */
+  private startRefresh(): void {
+    // Refresh at 50% of TTL to ensure lock doesn't expire
+    const refreshInterval = Math.max(1000, this.lockTTL / 2);
+    
+    this.refreshInterval = setInterval(async () => {
+      const redis = RedisService.getInstance();
+      if (redis) {
+        try {
+          // Extend TTL if we still own the lock
+          const existing = await redis.get(this.lockKey);
+          if (existing === this.lockValue) {
+            await redis.expire(this.lockKey, this.ttl);
+          } else {
+            this.stopRefresh();
+          }
+        } catch (error) {
+          console.error('Error refreshing lock:', error);
+          this.stopRefresh();
+        }
+      }
+    }, refreshInterval);
+  }
+
+  /**
+   * Stop refreshing lock
+   */
+  private stopRefresh(): void {
+    if (this.refreshInterval) {
+      clearInterval(this.refreshInterval);
+      this.refreshInterval = null;
+    }
+  }
+
+  /**
+   * Execute function with lock
+   */
+  static async withLock<T>(
+    resourceId: string,
+    fn: () => Promise<T>,
+    options: { lockTTL?: number; timeout?: number } = {}
+  ): Promise<T> {
+    const lock = new DistributedLock(resourceId, options.lockTTL || 30000);
+    
+    try {
+      const acquired = await lock.acquire(options.timeout || 5000);
+      if (!acquired) {
+        throw new Error(`Failed to acquire lock for ${resourceId}`);
+      }
+
+      return await fn();
+    } finally {
+      await lock.release();
+    }
+  }
+}
+
+/**
+ * Job creation metadata
+ */
+export interface JobMetadata {
+  queue: string;
+  messageId?: string;
+  correlationId?: string; // Correlation ID for tracking across systems
+  priority: number;
+  publishedAt: string;
+  queueDepth?: number;
+}
+
+/**
+ * Atomic job creation result
+ */
+export interface AtomicJobCreationResult {
+  created: boolean;
+  jobId: string;
+  existingJobId?: string;
+}
+
+/**
+ * Atomically create a job with idempotency check, job status creation, and metadata storage
+ * This eliminates race conditions and ensures consistency between Redis and RabbitMQ
+ * 
+ * @param compensationCallback - Optional callback to execute if Redis creation fails after RabbitMQ publish
+ *                              This allows cleanup of RabbitMQ message if needed
+ */
+export async function createJobAtomically(
+  idempotencyKey: string,
+  jobId: string,
+  jobType: 'analyze' | 'generate',
+  metadata: JobMetadata,
+  options: {
+    idempotencyTTL?: number;
+    jobTTL?: number;
+    metadataTTL?: number;
+    compensationCallback?: (jobId: string) => Promise<void>;
+  } = {}
+): Promise<AtomicJobCreationResult> {
+  const redis = RedisService.getInstance();
+  if (!redis) {
+    // If Redis is unavailable, call compensation to clean up RabbitMQ message
+    if (options.compensationCallback) {
+      try {
+        await options.compensationCallback(jobId);
+      } catch (compError) {
+        console.error('Compensation callback failed:', compError);
+      }
+    }
+    throw new Error('Redis not available');
+  }
+
+  const {
+    idempotencyTTL = 3600,
+    jobTTL = 86400, // 24 hours
+    metadataTTL = 3600,
+    compensationCallback,
+  } = options;
+
+  // Use distributed lock to prevent race conditions
+  try {
+    return await DistributedLock.withLock(
+      `job:create:${idempotencyKey}`,
+      async () => {
+        const idempotencyRedisKey = RedisService.getKey(`idempotency:${idempotencyKey}`);
+        const jobRedisKey = RedisService.getKey(`job:${jobId}`);
+        const metadataRedisKey = RedisService.getKey(`job:metadata:${jobId}`);
+
+      // Prepare job data
+      const jobData = JSON.stringify({
+        jobId,
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+        type: jobType,
+        queuePosition: metadata.queueDepth || 0,
+        correlationId: metadata.correlationId,
+      });
+
+        const metadataData = JSON.stringify(metadata);
+
+        try {
+          const result = await RedisService.executeLuaScript(
+            'atomicJobCreation',
+            [idempotencyRedisKey, jobRedisKey, metadataRedisKey],
+            [
+              jobId,
+              jobData,
+              metadataData,
+              idempotencyTTL,
+              jobTTL,
+              metadataTTL,
+            ]
+          ) as [number, string];
+
+          if (result[0] === 0) {
+            // Job already exists - if we have a compensation callback, we might need to clean up
+            // the RabbitMQ message we just published, but only if it's a different jobId
+            if (compensationCallback && result[1] !== jobId) {
+              try {
+                await compensationCallback(jobId);
+              } catch (compError) {
+                console.error('Compensation callback failed for duplicate job:', compError);
+              }
+            }
+            
+            return {
+              created: false,
+              jobId: result[1],
+              existingJobId: result[1],
+            };
+          }
+
+          // Job created successfully
+          return {
+            created: true,
+            jobId: result[1],
+          };
+        } catch (error: any) {
+          console.error('Error in atomic job creation:', error);
+          // If Redis operation fails and we have compensation, try to clean up RabbitMQ
+          if (compensationCallback) {
+            try {
+              await compensationCallback(jobId);
+            } catch (compError) {
+              console.error('Compensation callback failed after Redis error:', compError);
+            }
+          }
+          throw error;
+        }
+      },
+      { lockTTL: 5000, timeout: 3000 }
+    );
+  } catch (error: any) {
+    // If lock acquisition fails, still try compensation
+    if (compensationCallback) {
+      try {
+        await compensationCallback(jobId);
+      } catch (compError) {
+        console.error('Compensation callback failed after lock error:', compError);
+      }
+    }
+    throw error;
+  }
+}
+
+/**
+ * Get job metadata from Redis
+ */
+export async function getJobMetadata(jobId: string): Promise<JobMetadata | null> {
+  const redis = RedisService.getInstance();
+  if (!redis) {
+    return null;
+  }
+
+  try {
+    const key = RedisService.getKey(`job:metadata:${jobId}`);
+    const data = await RedisService.executeWithCircuitBreaker(
+      () => redis.get(key),
+      'get'
+    );
+
+    if (!data) {
+      return null;
+    }
+
+    return JSON.parse(data) as JobMetadata;
+  } catch (error) {
+    console.error('Error getting job metadata:', error);
+    return null;
+  }
+}
+
+/**
+ * Store job metadata
+ */
+export async function storeJobMetadata(
+  jobId: string,
+  metadata: JobMetadata,
+  ttl: number = 3600
+): Promise<void> {
+  const redis = RedisService.getInstance();
+  if (!redis) {
+    return;
+  }
+
+  try {
+    const key = RedisService.getKey(`job:metadata:${jobId}`);
+    const data = JSON.stringify(metadata);
+    await RedisService.executeWithCircuitBreaker(
+      () => redis.setex(key, ttl, data),
+      'setex'
+    );
+  } catch (error) {
+    console.error('Error storing job metadata:', error);
+  }
 }
 

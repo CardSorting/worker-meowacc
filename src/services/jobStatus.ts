@@ -1,4 +1,4 @@
-import { RedisService } from './idempotency.js';
+import { RedisService, DistributedLock } from './idempotency.js';
 
 export type JobStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
 
@@ -12,6 +12,7 @@ export interface JobInfo {
   error?: string;
   queuePosition?: number;
   type?: 'analyze' | 'generate';
+  correlationId?: string; // Correlation ID for tracking across systems
 }
 
 // TTL for job status (24 hours)
@@ -50,12 +51,13 @@ export const jobStatus = {
   /**
    * Create a new job status entry
    */
-  async create(jobId: string, type?: 'analyze' | 'generate'): Promise<JobInfo> {
+  async create(jobId: string, type?: 'analyze' | 'generate', correlationId?: string): Promise<JobInfo> {
     const job: JobInfo = {
       jobId,
       status: 'pending',
       createdAt: new Date().toISOString(),
       type,
+      correlationId,
     };
     
     await saveJob(job);
@@ -142,6 +144,60 @@ export const jobStatus = {
   },
 
   /**
+   * Get jobs by correlation ID (for tracking related jobs)
+   */
+  async getByCorrelationId(correlationId: string): Promise<JobInfo[]> {
+    const redis = RedisService.getInstance();
+    if (!redis) {
+      return [];
+    }
+
+    try {
+      // Search for jobs with this correlation ID
+      // Note: This is a simple implementation that scans job keys
+      // For better performance with many jobs, consider using Redis Search or
+      // maintaining a separate index: correlationId -> jobIds
+      const pattern = RedisService.getKey('job:*');
+      const keys: string[] = [];
+      let cursor = '0';
+
+      do {
+        const result = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+        cursor = result[0];
+        keys.push(...result[1]);
+      } while (cursor !== '0');
+
+      // Get all jobs and filter by correlationId
+      const jobs: JobInfo[] = [];
+      if (keys.length > 0) {
+        const pipeline = redis.pipeline();
+        keys.forEach(key => pipeline.get(key));
+        const results = await pipeline.exec();
+
+        results?.forEach(([err, data]) => {
+          if (!err && data) {
+            try {
+              const job = JSON.parse(data as string) as JobInfo;
+              if (job.correlationId === correlationId) {
+                jobs.push(job);
+              }
+            } catch (parseError) {
+              // Ignore parse errors
+            }
+          }
+        });
+      }
+
+      return jobs.sort((a, b) => 
+        new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+      );
+    } catch (error) {
+      console.error('Error getting jobs by correlation ID:', error);
+      return [];
+    }
+  },
+
+  /**
    * Get multiple jobs by IDs (batch operation)
    */
   async getMany(jobIds: string[]): Promise<Map<string, JobInfo>> {
@@ -182,6 +238,86 @@ export const jobStatus = {
   cleanup(): void {
     // Redis TTL handles cleanup automatically
     // No manual cleanup needed
+  },
+
+  /**
+   * Process job with distributed lock to prevent duplicate processing
+   * This is the recommended way for workers to process jobs
+   * Enhanced to ensure Redis updates complete before returning
+   */
+  async processWithLock<T>(
+    jobId: string,
+    processor: (job: JobInfo) => Promise<T>
+  ): Promise<T> {
+    return DistributedLock.withLock(
+      `job:process:${jobId}`,
+      async () => {
+        const job = await this.get(jobId);
+        if (!job) {
+          // If job doesn't exist in Redis, create it as pending
+          // This handles cases where RabbitMQ message exists but Redis entry was lost
+          console.warn(`Job ${jobId} not found in Redis, creating as pending`);
+          await this.create(jobId);
+          const newJob = await this.get(jobId);
+          if (!newJob) {
+            throw new Error(`Failed to create job ${jobId}`);
+          }
+          return this.processWithLock(jobId, processor); // Retry with new job
+        }
+
+        // Check if already processing or completed
+        if (job.status === 'processing') {
+          throw new Error(`Job ${jobId} is already being processed`);
+        }
+        if (job.status === 'completed') {
+          // Allow idempotent processing - return existing result if available
+          return processor(job);
+        }
+        if (job.status === 'failed' || job.status === 'cancelled') {
+          throw new Error(`Job ${jobId} is in ${job.status} state`);
+        }
+
+        // Update to processing - ensure this completes before proceeding
+        await this.setStatus(jobId, 'processing');
+        
+        // Verify the update was successful
+        const updatedJob = await this.get(jobId);
+        if (!updatedJob || updatedJob.status !== 'processing') {
+          throw new Error(`Failed to update job ${jobId} to processing status`);
+        }
+
+        try {
+          // Process job
+          const result = await processor(job);
+          
+          // Ensure result is stored before returning
+          // The processor should call setStatus, but we verify here
+          const finalJob = await this.get(jobId);
+          if (finalJob && finalJob.status === 'processing') {
+            // If still processing, the processor didn't update status
+            // This shouldn't happen if processor follows the pattern, but safety check
+            console.warn(`Job ${jobId} still in processing state after processor completed`);
+          }
+          
+          return result;
+        } catch (error: any) {
+          // Update to failed on error - ensure this completes
+          try {
+            await this.setStatus(jobId, 'failed', undefined, error.message);
+            // Verify update
+            const failedJob = await this.get(jobId);
+            if (failedJob && failedJob.status !== 'failed') {
+              console.error(`Failed to update job ${jobId} to failed status`);
+            }
+          } catch (statusError) {
+            console.error(`Error updating job ${jobId} to failed:`, statusError);
+            // Don't throw - the original error is more important
+          }
+          throw error;
+        }
+      },
+      { lockTTL: 300000, timeout: 5000 } // 5 minute lock, 5 second timeout
+    );
   },
 };
 

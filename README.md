@@ -248,15 +248,68 @@ This service implements industry-standard best practices for Cloud Run:
 9. **Resource Optimization**: Efficient Docker image with minimal layers
 10. **Observability**: Comprehensive logging for debugging and monitoring
 
+## Workers
+
+This service uses RabbitMQ for job queuing and Redis for job status tracking. Workers process jobs from RabbitMQ queues using distributed locking for reliability.
+
+### Worker Examples
+
+See the `examples/` directory for complete worker implementations:
+
+- **`examples/worker-example.ts`** - Full-featured worker with error handling
+- **`examples/worker-simple.ts`** - Minimal implementation
+
+### Quick Worker Setup
+
+```typescript
+import { rabbitMQ, JobMessage } from './src/services/rabbitmq.js';
+import { jobStatus } from './src/services/jobStatus.js';
+import * as amqp from 'amqplib';
+
+async function handleMessage(
+  message: JobMessage,
+  rawMessage: amqp.ConsumeMessage
+): Promise<void> {
+  const { jobId } = message;
+
+  // Use processWithLock() for reliable processing
+  await jobStatus.processWithLock(jobId, async (job) => {
+    // Process your job here
+    const result = await processJob(message);
+    
+    // Update status
+    await jobStatus.setStatus(jobId, 'completed', result);
+  });
+}
+
+// Start worker
+await rabbitMQ.connect();
+await rabbitMQ.consume('ai.analyze', handleMessage, {
+  prefetch: 2,
+  maxRetries: 3,
+});
+```
+
+### Worker Features
+
+- **Distributed Locking**: Prevents duplicate processing across multiple workers
+- **Automatic Status Management**: Status is automatically set to 'processing' and 'failed'
+- **Direct Redis Updates**: No HTTP calls needed, faster and more scalable
+- **Error Handling**: Automatic retry logic and dead-letter queue support
+
+See [WORKFLOW_IMPROVEMENTS.md](WORKFLOW_IMPROVEMENTS.md) for detailed documentation and [examples/README.md](examples/README.md) for worker examples.
+
 ## Monitoring
 
 You can monitor the service using:
 - Cloud Run logs: `gcloud run services logs read meowacc-uploader`
 - Cloud Monitoring dashboard in Google Cloud Console
+- Metrics endpoint: `GET /metrics` - Returns RabbitMQ and Redis metrics
 
 ## Troubleshooting
 
 1. **Upload fails**: Check B2 credentials and bucket permissions
 2. **CORS errors**: Verify `ALLOWED_ORIGINS` includes your frontend domain
 3. **Timeout errors**: Increase Cloud Run timeout or optimize file processing
+4. **Worker issues**: Check RabbitMQ and Redis connectivity, see [WORKFLOW_IMPROVEMENTS.md](WORKFLOW_IMPROVEMENTS.md)
 

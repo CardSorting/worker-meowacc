@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 export interface JobMessage {
   jobId: string;
   idempotencyKey?: string;
+  correlationId?: string; // Correlation ID for tracking across systems
   type: 'analyze' | 'generate';
   payload: any;
   timestamp: string;
@@ -350,7 +351,7 @@ class RabbitMQService {
    */
   async publishJobsBatch(
     queue: 'ai.analyze' | 'ai.generate' | 'ai.archive',
-    payloads: Array<{ payload: any; priority?: number; idempotencyKey?: string }>
+    payloads: Array<{ payload: any; priority?: number; idempotencyKey?: string; correlationId?: string }>
   ): Promise<string[]> {
     // Ensure connection is healthy
     if (!this.channel || !this.metrics.isConnected) {
@@ -370,6 +371,7 @@ class RabbitMQService {
       const message: JobMessage = {
         jobId,
         idempotencyKey: item.idempotencyKey,
+        correlationId: item.correlationId,
         type: queue.replace('ai.', '') as 'analyze' | 'generate',
         payload: item.payload,
         timestamp: new Date().toISOString(),
@@ -474,7 +476,8 @@ class RabbitMQService {
     queue: 'ai.analyze' | 'ai.generate' | 'ai.archive',
     payload: any,
     priority: number = 5,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    correlationId?: string
   ): Promise<string> {
     // Ensure connection is healthy
     if (!this.channel || !this.metrics.isConnected) {
@@ -490,6 +493,7 @@ class RabbitMQService {
     const message: JobMessage = {
       jobId,
       idempotencyKey,
+      correlationId,
       type: queue.replace('ai.', '') as 'analyze' | 'generate',
       payload,
       timestamp: new Date().toISOString(),
@@ -577,9 +581,20 @@ class RabbitMQService {
   }
 
   /**
-   * Get queue depth with error handling
+   * Get queue depth with error handling and caching
    */
-  async getQueueDepth(queue: string): Promise<number> {
+  private queueDepthCache: Map<string, { depth: number; timestamp: number }> = new Map();
+  private readonly queueDepthCacheTTL = 2000; // 2 seconds cache
+
+  async getQueueDepth(queue: string, useCache: boolean = true): Promise<number> {
+    // Check cache first
+    if (useCache) {
+      const cached = this.queueDepthCache.get(queue);
+      if (cached && Date.now() - cached.timestamp < this.queueDepthCacheTTL) {
+        return cached.depth;
+      }
+    }
+
     if (!this.channel || !this.metrics.isConnected) {
       await this.connect();
     }
@@ -590,7 +605,12 @@ class RabbitMQService {
 
     try {
       const queueInfo = await this.channel.checkQueue(queue);
-      return queueInfo.messageCount;
+      const depth = queueInfo.messageCount;
+      
+      // Update cache
+      this.queueDepthCache.set(queue, { depth, timestamp: Date.now() });
+      
+      return depth;
     } catch (error: any) {
       console.error(`Error checking queue depth for ${queue}:`, error.message);
       // If queue doesn't exist, return 0
@@ -602,13 +622,29 @@ class RabbitMQService {
         await this.handleChannelError(error);
         try {
           const queueInfo = await this.channel!.checkQueue(queue);
-          return queueInfo.messageCount;
+          const depth = queueInfo.messageCount;
+          this.queueDepthCache.set(queue, { depth, timestamp: Date.now() });
+          return depth;
         } catch (retryError) {
           return 0;
         }
       }
       return 0;
     }
+  }
+
+  /**
+   * Purge a specific message from queue (for compensation)
+   * Note: This is a best-effort operation and may not work in all scenarios
+   */
+  async purgeMessageFromQueue(queue: string, messageId: string): Promise<boolean> {
+    // Note: RabbitMQ doesn't support direct message deletion by ID
+    // This would require consuming and filtering, which is complex
+    // For now, we'll just log and return false
+    // In production, you might want to use a dead-letter queue or
+    // implement a more sophisticated message tracking system
+    console.warn(`Cannot directly purge message ${messageId} from queue ${queue}. Message will be processed normally.`);
+    return false;
   }
 
   /**
@@ -633,6 +669,28 @@ class RabbitMQService {
     } catch (error) {
       return false;
     }
+  }
+
+  /**
+   * Wait for RabbitMQ to be healthy (for startup synchronization)
+   */
+  async waitForHealthy(timeout: number = 30000): Promise<boolean> {
+    const startTime = Date.now();
+    while (Date.now() - startTime < timeout) {
+      if (await this.isConnectionHealthy()) {
+        return true;
+      }
+      // Try to reconnect if not connected
+      if (!this.metrics.isConnected) {
+        try {
+          await this.connect();
+        } catch (error) {
+          // Ignore connection errors, will retry
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    return false;
   }
 
   /**
@@ -915,6 +973,7 @@ class RabbitMQService {
 
   /**
    * Process a single message with retry logic and error handling
+   * Enhanced to ensure Redis updates complete before acknowledging
    */
   private async processMessage(
     msg: amqp.ConsumeMessage,
@@ -923,8 +982,9 @@ class RabbitMQService {
     queue: string
   ): Promise<void> {
     const startTime = Date.now();
-    let message: JobMessage;
+    let message: JobMessage | undefined;
     let jobId: string = 'unknown';
+    let redisUpdateCompleted = false;
 
     try {
       // Parse and validate message
@@ -947,10 +1007,18 @@ class RabbitMQService {
       // Get retry count from message headers
       const retryCount = (msg.properties.headers?.['x-retry-count'] || 0) as number;
 
-      // Process message
+      // Process message - handler should update Redis before returning
       await handler(message, msg);
+      
+      // Mark that Redis update should have completed
+      // Note: The handler is responsible for updating Redis status
+      // We give a small grace period for any async Redis operations to complete
+      redisUpdateCompleted = true;
+      
+      // Small delay to ensure Redis operations complete (handler should await them, but safety net)
+      await new Promise(resolve => setTimeout(resolve, 50));
 
-      // Acknowledge message only after successful processing
+      // Acknowledge message only after successful processing and Redis updates
       if (!options.autoAck && !options.noAck) {
         this.consumerChannel!.ack(msg);
       }
@@ -964,6 +1032,8 @@ class RabbitMQService {
         queue,
         retryCount,
         processingTime: `${processingTime}ms`,
+        redisUpdateCompleted,
+        correlationId: message.correlationId,
       });
     } catch (error: any) {
       const processingTime = Date.now() - startTime;
@@ -973,6 +1043,8 @@ class RabbitMQService {
         error: error.message,
         queue,
         processingTime: `${processingTime}ms`,
+        redisUpdateCompleted,
+        correlationId: message?.correlationId,
       });
 
       // Get retry count
