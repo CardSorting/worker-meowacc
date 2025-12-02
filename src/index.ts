@@ -949,11 +949,62 @@ app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunc
     }
 
     // Update queue position if still pending
+    // Calculate more accurate position by considering processing jobs
     if (job.status === 'pending' && job.type) {
       const queue = job.type === 'analyze' ? 'ai.analyze' : 'ai.generate';
       const queueDepth = await rabbitMQ.getQueueDepth(queue);
-      await jobStatus.update(jobId, { queuePosition: queueDepth });
-      job.queuePosition = queueDepth;
+      
+      // Get processing jobs count from Redis for more accurate position
+      // This accounts for jobs that are being processed but not yet in queue
+      try {
+        const { RedisService } = await import('./services/idempotency.js');
+        const redis = RedisService.getInstance();
+        if (redis) {
+          // Count jobs in processing state for this queue type
+          const pattern = RedisService.getKey('job:*');
+          let processingCount = 0;
+          let cursor = '0';
+          
+          // Use SCAN to find processing jobs (limited scan for performance)
+          do {
+            const scanResult = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 50);
+            cursor = scanResult[0];
+            const keys = scanResult[1];
+            
+            if (keys.length > 0) {
+              const pipeline = redis.pipeline();
+              keys.forEach(key => pipeline.get(key));
+              const jobData = await pipeline.exec();
+              
+              jobData?.forEach(([err, data]) => {
+                if (!err && data) {
+                  try {
+                    const jobInfo = JSON.parse(data as string) as any;
+                    if (jobInfo.status === 'processing' && jobInfo.type === job.type) {
+                      processingCount++;
+                    }
+                  } catch {
+                    // Ignore parse errors
+                  }
+                }
+              });
+            }
+          } while (cursor !== '0' && processingCount < 100); // Limit scan for performance
+          
+          // More accurate position = queue depth + processing count
+          const accuratePosition = Math.max(0, queueDepth + processingCount - 1);
+          await jobStatus.update(jobId, { queuePosition: accuratePosition });
+          job.queuePosition = accuratePosition;
+        } else {
+          // Fallback to simple queue depth
+          await jobStatus.update(jobId, { queuePosition: queueDepth });
+          job.queuePosition = queueDepth;
+        }
+      } catch (error) {
+        // Fallback to simple queue depth on error
+        await jobStatus.update(jobId, { queuePosition: queueDepth });
+        job.queuePosition = queueDepth;
+      }
     }
 
     res.json(job);

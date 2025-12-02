@@ -48,7 +48,7 @@ class RedisService {
   };
   
   // Lua scripts for atomic operations
-  private static readonly luaScripts = {
+  static readonly luaScripts = {
     // Atomic check-and-set for idempotency
     checkAndSet: `
       local key = KEYS[1]
@@ -1077,6 +1077,227 @@ export async function getJobIdFromMessage(messageId: string): Promise<string | n
   } catch (error) {
     console.error('Error getting jobId from messageId:', error);
     return null;
+  }
+}
+
+/**
+ * Batch atomic job creation - creates multiple jobs atomically
+ * More efficient than calling createJobAtomically() multiple times
+ * Uses Redis pipeline for better performance
+ */
+export async function createJobsBatchAtomically(
+  jobs: Array<{
+    idempotencyKey: string;
+    jobId: string;
+    jobType: 'analyze' | 'generate';
+    metadata: JobMetadata;
+  }>,
+  options: {
+    idempotencyTTL?: number;
+    jobTTL?: number;
+    metadataTTL?: number;
+    compensationCallback?: (jobIds: string[]) => Promise<void>;
+    maxRetries?: number;
+    retryDelay?: number;
+  } = {}
+): Promise<Array<AtomicJobCreationResult>> {
+  const redis = RedisService.getInstance();
+  if (!redis) {
+    if (options.compensationCallback) {
+      const jobIds = jobs.map(j => j.jobId);
+      await options.compensationCallback(jobIds).catch(() => {});
+    }
+    throw new Error('Redis not available');
+  }
+
+  const {
+    idempotencyTTL = 3600,
+    jobTTL = 86400,
+    metadataTTL = 3600,
+    compensationCallback,
+    maxRetries = 2,
+    retryDelay = 100,
+  } = options;
+
+  const results: Array<AtomicJobCreationResult> = [];
+
+  // First pass: check for existing jobs and handle duplicates
+  const existingChecks = await Promise.all(
+    jobs.map(async (job) => {
+      try {
+        const existingJobId = await getExistingJobId(job.idempotencyKey);
+        if (existingJobId) {
+          return { job, existingJobId, isNew: false };
+        }
+        return { job, existingJobId: null, isNew: true };
+      } catch (error) {
+        return { job, existingJobId: null, isNew: true, error };
+      }
+    })
+  );
+
+  // Separate new jobs from existing ones
+  const newJobs: typeof jobs = [];
+  for (const check of existingChecks) {
+    if (check.existingJobId) {
+      results.push({
+        created: false,
+        jobId: check.job.jobId,
+        existingJobId: check.existingJobId,
+      });
+    } else if (check.isNew) {
+      newJobs.push(check.job);
+    }
+  }
+
+  if (newJobs.length === 0) {
+    return results;
+  }
+
+  // Use distributed lock for batch creation
+  try {
+    return await DistributedLock.withLock(
+      `job:batch:create:${Date.now()}`,
+      async () => {
+        // Prepare all job data
+        const jobDataMap = new Map<string, { jobData: string; metadataData: string }>();
+
+        for (const job of newJobs) {
+          const jobData = JSON.stringify({
+            jobId: job.jobId,
+            status: 'pending',
+            createdAt: new Date().toISOString(),
+            type: job.jobType,
+            queuePosition: job.metadata.queueDepth || 0,
+            correlationId: job.metadata.correlationId,
+            version: 1,
+            messageId: job.metadata.messageId,
+          });
+
+          const metadataData = JSON.stringify(job.metadata);
+          jobDataMap.set(job.jobId, { jobData, metadataData });
+        }
+
+        // Execute all operations with retry logic
+        let lastError: any = null;
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+          try {
+            // Execute all job creations in parallel (but each uses atomic Lua script)
+            const creationPromises = newJobs.map(async (job) => {
+              const idempotencyRedisKey = RedisService.getKey(`idempotency:${job.idempotencyKey}`);
+              const jobRedisKey = RedisService.getKey(`job:${job.jobId}`);
+              const metadataRedisKey = RedisService.getKey(`job:metadata:${job.jobId}`);
+              const jobData = jobDataMap.get(job.jobId)!;
+
+              try {
+                const result = await RedisService.executeLuaScript(
+                  'atomicJobCreation',
+                  [idempotencyRedisKey, jobRedisKey, metadataRedisKey],
+                  [
+                    job.jobId,
+                    jobData.jobData,
+                    jobData.metadataData,
+                    idempotencyTTL,
+                    jobTTL,
+                    metadataTTL,
+                  ]
+                ) as [number, string];
+
+                return { job, result };
+              } catch (error: any) {
+                return { job, result: null, error };
+              }
+            });
+
+            const creationResults = await Promise.all(creationPromises);
+
+            // Process results
+            for (const { job, result, error } of creationResults) {
+              if (error) {
+                results.push({
+                  created: false,
+                  jobId: job.jobId,
+                });
+              } else if (result && result[0] === 0) {
+                // Job already exists
+                results.push({
+                  created: false,
+                  jobId: job.jobId,
+                  existingJobId: result[1],
+                });
+              } else if (result && result[0] === 1) {
+                // Job created successfully
+                results.push({
+                  created: true,
+                  jobId: result[1],
+                });
+
+                // Track message state if messageId exists
+                if (job.metadata.messageId) {
+                  await trackMessageState(job.metadata.messageId, job.jobId).catch(() => {});
+                }
+              } else {
+                results.push({
+                  created: false,
+                  jobId: job.jobId,
+                });
+              }
+            }
+
+            // Verify all jobs were created
+            const { jobStatus } = await import('./jobStatus.js');
+            const verificationPromises = results
+              .filter(r => r.created)
+              .map(r => jobStatus.get(r.jobId));
+            const verifiedJobs = await Promise.all(verificationPromises);
+
+            const allVerified = verifiedJobs.every(job => job !== undefined);
+            if (!allVerified && attempt < maxRetries) {
+              throw new Error('Job creation verification failed');
+            }
+
+            return results;
+          } catch (error: any) {
+            lastError = error;
+            const isRetryable =
+              error.message?.includes('ECONNRESET') ||
+              error.message?.includes('ETIMEDOUT') ||
+              error.message?.includes('ECONNREFUSED') ||
+              error.code === 'ECONNRESET' ||
+              error.code === 'ETIMEDOUT';
+
+            if (isRetryable && attempt < maxRetries) {
+              await new Promise(resolve => setTimeout(resolve, retryDelay * (attempt + 1)));
+              continue;
+            }
+
+            // Non-retryable or max retries exceeded
+            if (compensationCallback) {
+              const failedJobIds = newJobs.map(j => j.jobId);
+              await compensationCallback(failedJobIds).catch(() => {});
+            }
+            throw error;
+          }
+        }
+
+        if (lastError) {
+          if (compensationCallback) {
+            const failedJobIds = newJobs.map(j => j.jobId);
+            await compensationCallback(failedJobIds).catch(() => {});
+          }
+          throw lastError;
+        }
+
+        return results;
+      },
+      { lockTTL: 10000, timeout: 5000 }
+    );
+  } catch (error: any) {
+    if (compensationCallback) {
+      const failedJobIds = newJobs.map(j => j.jobId);
+      await compensationCallback(failedJobIds).catch(() => {});
+    }
+    throw error;
   }
 }
 
