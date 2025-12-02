@@ -19,6 +19,13 @@ import cors from 'cors';
 import rateLimit from 'express-rate-limit';
 import B2 from 'backblaze-b2';
 import { v4 as uuidv4 } from 'uuid';
+import { rabbitMQ } from './services/rabbitmq';
+import { jobStatus } from './services/jobStatus';
+import {
+  generateIdempotencyKey,
+  getExistingJobId,
+  storeIdempotencyKey,
+} from './services/idempotency';
 
 // Types
 interface LogEntry {
@@ -470,6 +477,18 @@ const gracefulShutdown = (signal: string) => {
   log.info(`Received ${signal}, starting graceful shutdown`);
   isShuttingDown = true;
   
+  // Close RabbitMQ connection
+  rabbitMQ.close().catch((error) => {
+    log.warning('Error closing RabbitMQ connection', { error: error.message });
+  });
+  
+  // Close Redis connection
+  import('./services/idempotency').then(({ disconnectRedis }) => {
+    disconnectRedis().catch((error) => {
+      log.warning('Error closing Redis connection', { error: error.message });
+    });
+  });
+  
   // Stop accepting new requests
   server.close(() => {
     log.info('HTTP server closed');
@@ -505,6 +524,225 @@ process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
   process.exit(1);
 });
 
+// Initialize RabbitMQ on startup
+rabbitMQ.connect().catch((error) => {
+  log.warning('RabbitMQ connection failed (will retry on first use)', { error: error.message });
+});
+
+// AI Job Endpoints
+
+// POST /v1/ai/analyze - Submit image analysis job
+app.post('/v1/ai/analyze', async (req: Request, res: Response, next: NextFunction) => {
+  const requestId = (req as any).requestId;
+
+  try {
+    const { image } = req.body;
+    if (!image) {
+      const err: AppError = new Error('Image is required');
+      err.statusCode = 400;
+      err.code = 'MISSING_IMAGE';
+      return next(err);
+    }
+
+    // Generate idempotency key
+    const idempotencyKey = generateIdempotencyKey(image);
+
+    // Check for existing job
+    const existingJobId = await getExistingJobId(idempotencyKey);
+    if (existingJobId) {
+      const existingJob = jobStatus.get(existingJobId);
+      if (existingJob && existingJob.status !== 'failed') {
+        log.info('Returning existing analysis job', { jobId: existingJobId }, requestId);
+        const queueDepth = await rabbitMQ.getQueueDepth('ai.analyze');
+        return res.json({
+          jobId: existingJobId,
+          status: existingJob.status,
+          estimatedWait: queueDepth * 30,
+          queuePosition: queueDepth,
+        });
+      }
+    }
+
+    // Publish job to queue
+    const jobId = await rabbitMQ.publishJob('ai.analyze', { image }, 10, idempotencyKey);
+
+    // Store idempotency key
+    await storeIdempotencyKey(idempotencyKey, jobId);
+
+    // Create job status
+    const job = jobStatus.create(jobId, 'analyze');
+    const queueDepth = await rabbitMQ.getQueueDepth('ai.analyze');
+    job.queuePosition = queueDepth;
+
+    log.info('Analysis job created', { jobId, queueDepth, idempotencyKey }, requestId);
+
+    res.status(202).json({
+      jobId,
+      status: 'pending',
+      estimatedWait: queueDepth * 30, // ~30s per job
+      queuePosition: queueDepth,
+    });
+  } catch (error: any) {
+    log.error('Failed to create analysis job', { error: error.message }, requestId);
+    next(error);
+  }
+});
+
+// POST /v1/ai/generate - Submit image generation job
+app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFunction) => {
+  const requestId = (req as any).requestId;
+
+  try {
+    const { image, prompt, mode, variant, intensity, mangaPanelConfig } = req.body;
+    if (!image || !prompt) {
+      const err: AppError = new Error('Image and prompt are required');
+      err.statusCode = 400;
+      err.code = 'MISSING_REQUIRED_FIELDS';
+      return next(err);
+    }
+
+    // Generate idempotency key
+    const idempotencyKey = generateIdempotencyKey(image, prompt);
+
+    // Check for existing job
+    const existingJobId = await getExistingJobId(idempotencyKey);
+    if (existingJobId) {
+      const existingJob = jobStatus.get(existingJobId);
+      if (existingJob && existingJob.status !== 'failed') {
+        log.info('Returning existing generation job', { jobId: existingJobId }, requestId);
+        const queueDepth = await rabbitMQ.getQueueDepth('ai.generate');
+        return res.json({
+          jobId: existingJobId,
+          status: existingJob.status,
+          estimatedWait: queueDepth * 45,
+          queuePosition: queueDepth,
+        });
+      }
+    }
+
+    // Publish job to queue
+    const jobId = await rabbitMQ.publishJob(
+      'ai.generate',
+      {
+        image,
+        prompt,
+        mode,
+        variant,
+        intensity,
+        mangaPanelConfig,
+      },
+      10, // High priority
+      idempotencyKey
+    );
+
+    // Store idempotency key
+    await storeIdempotencyKey(idempotencyKey, jobId);
+
+    // Create job status
+    const job = jobStatus.create(jobId, 'generate');
+    const queueDepth = await rabbitMQ.getQueueDepth('ai.generate');
+    job.queuePosition = queueDepth;
+
+    log.info('Generation job created', { jobId, queueDepth, idempotencyKey }, requestId);
+
+    res.status(202).json({
+      jobId,
+      status: 'pending',
+      estimatedWait: queueDepth * 45, // ~45s per job
+      queuePosition: queueDepth,
+    });
+  } catch (error: any) {
+    log.error('Failed to create generation job', { error: error.message }, requestId);
+    next(error);
+  }
+});
+
+// GET /v1/ai/jobs/:jobId - Get job status
+app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunction) => {
+  const { jobId } = req.params;
+  const requestId = (req as any).requestId;
+
+  try {
+    const job = jobStatus.get(jobId);
+
+    if (!job) {
+      const err: AppError = new Error('Job not found');
+      err.statusCode = 404;
+      err.code = 'JOB_NOT_FOUND';
+      return next(err);
+    }
+
+    // Update queue position if still pending
+    if (job.status === 'pending' && job.type) {
+      const queue = job.type === 'analyze' ? 'ai.analyze' : 'ai.generate';
+      const queueDepth = await rabbitMQ.getQueueDepth(queue);
+      job.queuePosition = queueDepth;
+    }
+
+    res.json(job);
+  } catch (error: any) {
+    log.error('Failed to get job status', { jobId, error: error.message }, requestId);
+    next(error);
+  }
+});
+
+// POST /v1/ai/jobs/:jobId/status - Update job status (internal, called by worker)
+app.post('/v1/ai/jobs/:jobId/status', async (req: Request, res: Response, next: NextFunction) => {
+  const { jobId } = req.params;
+  const { status, result, error } = req.body;
+  const requestId = (req as any).requestId;
+
+  try {
+    // Simple auth check (in production, use proper authentication)
+    const authHeader = req.headers.authorization;
+    if (authHeader !== `Bearer ${process.env.WORKER_AUTH_TOKEN || 'worker-secret'}`) {
+      const err: AppError = new Error('Unauthorized');
+      err.statusCode = 401;
+      err.code = 'UNAUTHORIZED';
+      return next(err);
+    }
+
+    if (!['processing', 'completed', 'failed'].includes(status)) {
+      const err: AppError = new Error('Invalid status');
+      err.statusCode = 400;
+      err.code = 'INVALID_STATUS';
+      return next(err);
+    }
+
+    jobStatus.setStatus(jobId, status as 'processing' | 'completed' | 'failed', result, error);
+
+    log.info('Job status updated', { jobId, status }, requestId);
+
+    res.json({ success: true, jobId, status });
+  } catch (error: any) {
+    log.error('Failed to update job status', { jobId, error: error.message }, requestId);
+    next(error);
+  }
+});
+
+// DELETE /v1/ai/jobs/:jobId - Cancel job
+app.delete('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunction) => {
+  const { jobId } = req.params;
+  const requestId = (req as any).requestId;
+
+  try {
+    const cancelled = jobStatus.cancel(jobId);
+
+    if (cancelled) {
+      log.info('Job cancelled', { jobId }, requestId);
+      res.json({ cancelled: true, message: 'Job cancelled' });
+    } else {
+      const err: AppError = new Error('Job cannot be cancelled');
+      err.statusCode = 400;
+      err.code = 'JOB_CANNOT_BE_CANCELLED';
+      return next(err);
+    }
+  } catch (error: any) {
+    log.error('Failed to cancel job', { jobId, error: error.message }, requestId);
+    next(error);
+  }
+});
+
 // Start server
 const server = app.listen(PORT, () => {
   log.info('Cloud Run service started', {
@@ -514,6 +752,8 @@ const server = app.listen(PORT, () => {
     ...(process.env.B2_REGION && { region: process.env.B2_REGION }),
     ...(B2_PUBLIC_URL && { publicUrl: B2_PUBLIC_URL }),
     maxFileSize: `${MAX_FILE_SIZE} bytes`,
+    rabbitMQ: process.env.CLOUDAMQP_URL ? 'configured' : 'not configured',
+    redis: process.env.REDIS_URL ? 'configured' : 'not configured',
   });
 });
 
