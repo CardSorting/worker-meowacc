@@ -38,6 +38,7 @@ steps:
     timeout: '600s'
     
   # Deploy container image to Cloud Run with best practices for workers
+  # Optimized for pre-flight checks and cold start performance
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'deploy-cloud-run'
     entrypoint: gcloud
@@ -56,8 +57,21 @@ steps:
       - '--min-instances=1'  # Keep at least 1 instance running (important for workers)
       - '--concurrency=1'  # Process one request at a time per instance
       - '--port=8080'
-      # Health check configuration
+      # Health check configuration (optimized for pre-flight)
       - '--health-check-path=/health'
+      # Startup probe (pre-flight check) - fast timeout for quick startup
+      - '--startup-cpu-boost'  # Boost CPU during startup for faster initialization
+      # Readiness probe configuration
+      - '--readiness-path=/ready'
+      - '--readiness-timeout=2'  # 2 second timeout (optimized for pre-flight)
+      - '--readiness-interval=5'  # Check every 5 seconds
+      - '--readiness-failure-threshold=3'  # 3 failures before marking not ready
+      - '--readiness-success-threshold=1'  # 1 success to mark ready
+      # Liveness probe configuration
+      - '--liveness-path=/health'
+      - '--liveness-timeout=2'  # 2 second timeout
+      - '--liveness-interval=30'  # Check every 30 seconds
+      - '--liveness-failure-threshold=3'  # 3 failures before restart
       # Revision annotations for better tracking
       - '--revision-annotations=commit-sha=$SHORT_SHA,commit-branch=$BRANCH_NAME'
     waitFor: ['push-sha-tag', 'push-latest-tag']

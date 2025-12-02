@@ -31,12 +31,44 @@ import { validateJobMessage, sanitizePrompt, validateAndSanitizeImage } from './
 import { extractMessageMetadata, ensureJobExists, verifyRedisUpdate, setLogger } from './alignment.js';
 import { tracing } from './tracing.js';
 
-// Load and validate configuration
+// Pre-flight optimization: Early configuration validation
+// Fail fast if configuration is invalid (before any connections)
 let config: WorkerConfig;
 try {
   config = getConfig();
+  // Additional pre-flight validation
+  if (!config.gemini.apiKey || config.gemini.apiKey.length === 0) {
+    throw new Error('GEMINI_API_KEY is required but not set');
+  }
+  if (!config.rabbitMQ.url || config.rabbitMQ.url.length === 0) {
+    throw new Error('CLOUDAMQP_URL is required but not set');
+  }
+  if (config.redis.enabled && (!config.redis.url || config.redis.url.length === 0)) {
+    throw new Error('REDIS_URL is required but not set (or set REDIS_ENABLED=false)');
+  }
+  // Log successful validation (pre-flight optimization)
+  console.log(JSON.stringify({
+    severity: 'INFO',
+    message: 'Configuration validated successfully',
+    timestamp: new Date().toISOString(),
+    service: 'meowacc-worker',
+    config: {
+      port: config.port,
+      nodeEnv: config.nodeEnv,
+      rabbitMQ: { url: '***', prefetch: config.rabbitMQ.prefetch },
+      redis: { enabled: config.redis.enabled, url: config.redis.enabled ? '***' : 'disabled' },
+      gemini: { apiKey: '***', imageModel: config.gemini.imageModel },
+    },
+  }));
 } catch (error: any) {
-  console.error('Configuration validation failed:', error.message);
+  console.error(JSON.stringify({
+    severity: 'CRITICAL',
+    message: 'Configuration validation failed',
+    timestamp: new Date().toISOString(),
+    service: 'meowacc-worker',
+    error: error.message,
+    stack: error.stack,
+  }));
   process.exit(1);
 }
 
@@ -50,8 +82,18 @@ app.use(express.json({ limit: '10mb' })); // Limit request size
 // Service health state
 let isShuttingDown = false;
 let isReady = false;
+let isStarted = false; // Startup state (pre-flight)
 let activeConsumers: string[] = [];
 let healthCheckInterval: NodeJS.Timeout | null = null;
+
+// Pre-flight connection state
+let preflightConnections: {
+  rabbitMQ: Promise<void> | null;
+  redis: Promise<void> | null;
+} = {
+  rabbitMQ: null,
+  redis: null,
+};
 
 // Enhanced structured logging utility with log level filtering
 interface LogEntry {
@@ -855,6 +897,69 @@ async function handleJobMessage(
 }
 
 /**
+ * Pre-initialize connections for faster startup (pre-flight optimization)
+ * This establishes connections before workers start consuming
+ */
+async function preInitializeConnections(): Promise<void> {
+  log.info('Pre-initializing connections for fast startup');
+  
+  const startTime = Date.now();
+  
+  // Pre-connect to RabbitMQ (non-blocking, but track promise)
+  preflightConnections.rabbitMQ = (async () => {
+    try {
+      await rabbitMQ.connect();
+      log.info('RabbitMQ pre-initialized', {
+        latency: `${Date.now() - startTime}ms`,
+      });
+    } catch (error: any) {
+      log.warning('RabbitMQ pre-initialization failed', {
+        error: error.message,
+        note: 'Will retry during worker startup',
+      });
+    }
+  })();
+  
+  // Pre-connect to Redis (non-blocking, but track promise)
+  preflightConnections.redis = (async () => {
+    try {
+      const { RedisService } = await import('../../src/services/idempotency.js');
+      // Trigger connection by checking health (this ensures connection is established)
+      await RedisService.isHealthy();
+      log.info('Redis pre-initialized', {
+        latency: `${Date.now() - startTime}ms`,
+      });
+    } catch (error: any) {
+      log.warning('Redis pre-initialization failed', {
+        error: error.message,
+        note: 'Will retry during worker startup',
+      });
+    }
+  })();
+  
+  // Wait for both connections with timeout (don't block startup)
+  try {
+    await Promise.race([
+      Promise.all([
+        preflightConnections.rabbitMQ,
+        preflightConnections.redis,
+      ]),
+      new Promise((_, reject) => 
+        setTimeout(() => reject(new Error('Pre-initialization timeout')), 10000)
+      ),
+    ]);
+    log.info('All connections pre-initialized', {
+      totalLatency: `${Date.now() - startTime}ms`,
+    });
+  } catch (error: any) {
+    log.warning('Pre-initialization timeout or error', {
+      error: error.message,
+      note: 'Connections will be established lazily during worker startup',
+    });
+  }
+}
+
+/**
  * Start worker for analyze queue with configuration-based settings
  */
 async function startAnalyzeWorker(): Promise<void> {
@@ -863,8 +968,17 @@ async function startAnalyzeWorker(): Promise<void> {
     concurrency: config.rabbitMQ.concurrency.analyze,
   });
 
-  // Connect to RabbitMQ
-  await rabbitMQ.connect();
+  // Ensure RabbitMQ is connected (may already be from pre-initialization)
+  if (preflightConnections.rabbitMQ) {
+    try {
+      await preflightConnections.rabbitMQ;
+    } catch {
+      // Pre-initialization failed, connect now
+      await rabbitMQ.connect();
+    }
+  } else {
+    await rabbitMQ.connect();
+  }
 
   // Start consuming with configuration-based settings
   const consumerTag = await rabbitMQ.consume(
@@ -893,8 +1007,17 @@ async function startGenerateWorker(): Promise<void> {
     concurrency: config.rabbitMQ.concurrency.generate,
   });
 
-  // Connect to RabbitMQ
-  await rabbitMQ.connect();
+  // Ensure RabbitMQ is connected (may already be from pre-initialization)
+  if (preflightConnections.rabbitMQ) {
+    try {
+      await preflightConnections.rabbitMQ;
+    } catch {
+      // Pre-initialization failed, connect now
+      await rabbitMQ.connect();
+    }
+  } else {
+    await rabbitMQ.connect();
+  }
 
   // Start consuming with configuration-based settings
   const consumerTag = await rabbitMQ.consume(
@@ -915,10 +1038,16 @@ async function startGenerateWorker(): Promise<void> {
 }
 
 /**
- * Start all workers
+ * Start all workers with pre-flight optimizations
  */
 async function startWorkers(): Promise<void> {
   try {
+    // Mark as started (for startup probe)
+    isStarted = true;
+    
+    // Pre-initialize connections for faster startup
+    await preInitializeConnections();
+    
     // Start both workers
     await Promise.all([
       startAnalyzeWorker(),
@@ -928,6 +1057,7 @@ async function startWorkers(): Promise<void> {
     isReady = true;
     log.info('All workers started successfully', { 
       activeConsumers: activeConsumers.length,
+      startupTime: `${process.uptime() * 1000}ms`,
     });
   } catch (error: any) {
     log.critical('Failed to start workers', { error: error.message });
@@ -936,6 +1066,7 @@ async function startWorkers(): Promise<void> {
 }
 
 // Health check endpoints (required for Cloud Run)
+// Liveness probe - indicates the container is running
 app.get('/health', (_req: Request, res: Response) => {
   res.json({ 
     status: 'ok', 
@@ -944,8 +1075,36 @@ app.get('/health', (_req: Request, res: Response) => {
   });
 });
 
+// Startup probe - indicates the service has started (pre-flight check)
+// This is separate from readiness and should be fast
+app.get('/startup', async (_req: Request, res: Response) => {
+  if (isShuttingDown) {
+    res.status(503).json({
+      status: 'shutting_down',
+      timestamp: new Date().toISOString(),
+    });
+    return;
+  }
+  
+  if (isStarted) {
+    res.json({
+      status: 'started',
+      timestamp: new Date().toISOString(),
+      uptime: process.uptime(),
+    });
+    return;
+  }
+  
+  // Fast startup check - just verify process is initializing
+  res.status(503).json({
+    status: 'starting',
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime(),
+  });
+});
+
 // Readiness probe - indicates the service is ready to accept traffic
-// Enhanced with detailed health checks and timeout handling
+// Optimized for Cloud Run pre-flight checks with fast timeouts
 app.get('/ready', async (_req: Request, res: Response) => {
   if (isShuttingDown) {
     log.warning('Service is shutting down');
@@ -965,10 +1124,11 @@ app.get('/ready', async (_req: Request, res: Response) => {
     return;
   }
   
-  // Check all dependencies with timeout
+  // Optimized health checks with fast timeouts for pre-flight
+  // Cloud Run expects readiness checks to be fast (< 1s ideally)
   const checks: Record<string, { status: string; latency?: number; error?: string }> = {};
   let allHealthy = true;
-  const healthCheckTimeout = 5000; // 5 second timeout for health checks
+  const healthCheckTimeout = 2000; // 2 second timeout for pre-flight (reduced from 5s)
 
   // Check RabbitMQ connection with timeout
   try {
@@ -1376,9 +1536,12 @@ process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
 // Initialize alignment utilities with logger
 setLogger(log);
 
-// Start workers after a short delay to allow HTTP server to start
-setTimeout(async () => {
+// Pre-flight optimization: Start workers immediately (no delay)
+// HTTP server starts first, then workers start in parallel
+// This reduces cold start time for Cloud Run
+(async () => {
   try {
+    // Start workers immediately (pre-flight optimization)
     await startWorkers();
     startHealthCheckUpdates();
     log.info('Worker service fully initialized', {
@@ -1388,10 +1551,11 @@ setTimeout(async () => {
         logLevel: config.monitoring.logLevel,
         enableMetrics: config.worker.enableMetrics,
       },
+      startupTime: `${process.uptime() * 1000}ms`,
     });
   } catch (error: any) {
     log.critical('Failed to start workers', { error: error.message });
     process.exit(1);
   }
-}, 1000);
+})();
 
