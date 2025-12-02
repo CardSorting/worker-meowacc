@@ -79,7 +79,12 @@ class RabbitMQService {
   private isShuttingDown: boolean = false;
   
   // Consumer state
-  private activeConsumers: Map<string, { tag: string; handler: MessageHandler; options: ConsumerOptions }> = new Map();
+  private activeConsumers: Map<string, { 
+    tag: string; 
+    handler: MessageHandler; 
+    options: ConsumerOptions;
+    queue: string; // Track queue name for auto-recovery
+  }> = new Map();
   private processingMessages: Set<string> = new Set(); // Track in-flight messages
   private readonly defaultConsumerOptions: Required<ConsumerOptions> = {
     prefetch: 2, // Default: 2 unacknowledged messages per consumer
@@ -337,6 +342,128 @@ class RabbitMQService {
 
     // Bind DLQ to DLX
     await this.channel.bindQueue(this.QUEUES.DLQ, this.EXCHANGES.DLX, '');
+  }
+
+  /**
+   * Publish multiple jobs in batch (more efficient for high throughput)
+   * Returns array of jobIds in the same order as payloads
+   */
+  async publishJobsBatch(
+    queue: 'ai.analyze' | 'ai.generate' | 'ai.archive',
+    payloads: Array<{ payload: any; priority?: number; idempotencyKey?: string }>
+  ): Promise<string[]> {
+    // Ensure connection is healthy
+    if (!this.channel || !this.metrics.isConnected) {
+      await this.connect();
+    }
+
+    if (!this.channel) {
+      throw new Error('Channel not available');
+    }
+
+    const jobIds: string[] = [];
+    const messages: Array<{ jobId: string; message: JobMessage; buffer: Buffer }> = [];
+
+    // Prepare all messages
+    for (const item of payloads) {
+      const jobId = uuidv4();
+      const message: JobMessage = {
+        jobId,
+        idempotencyKey: item.idempotencyKey,
+        type: queue.replace('ai.', '') as 'analyze' | 'generate',
+        payload: item.payload,
+        timestamp: new Date().toISOString(),
+      };
+
+      const messageBuffer = Buffer.from(JSON.stringify(message));
+      
+      // Validate message size
+      const maxMessageSize = 1024 * 1024; // 1MB
+      if (messageBuffer.length > maxMessageSize) {
+        throw new Error(`Message size ${messageBuffer.length} exceeds maximum ${maxMessageSize} bytes`);
+      }
+
+      jobIds.push(jobId);
+      messages.push({ jobId, message, buffer: messageBuffer });
+    }
+
+    try {
+      // Publish all messages
+      const publishPromises = messages.map(({ jobId, buffer }, index) => {
+        const item = payloads[index];
+        const priority = item.priority ?? 5;
+        
+        return new Promise<void>((resolve, reject) => {
+          const sent = this.channel!.publish(
+            '',
+            queue,
+            buffer,
+            {
+              persistent: true,
+              priority: Math.max(0, Math.min(10, priority)),
+              messageId: item.idempotencyKey || jobId,
+              timestamp: Date.now(),
+              contentType: 'application/json',
+              deliveryMode: 2,
+            }
+          );
+
+          if (!sent) {
+            this.channel!.once('drain', () => resolve());
+            this.channel!.once('error', reject);
+          } else {
+            resolve();
+          }
+        });
+      });
+
+      await Promise.all(publishPromises);
+
+      // Wait for all confirmations
+      await new Promise<void>((resolve, reject) => {
+        const confirmationTimeout = setTimeout(() => {
+          reject(new Error('Batch message confirmation timeout'));
+        }, 30000); // 30 second timeout for batch
+
+        let acked = 0;
+        const ackHandler = () => {
+          acked++;
+          if (acked === messages.length) {
+            clearTimeout(confirmationTimeout);
+            this.channel!.removeListener('nack', nackHandler);
+            this.channel!.removeListener('error', errorHandler);
+            resolve();
+          }
+        };
+
+        const nackHandler = () => {
+          clearTimeout(confirmationTimeout);
+          this.channel!.removeListener('ack', ackHandler);
+          this.channel!.removeListener('error', errorHandler);
+          reject(new Error('One or more messages not confirmed (nack)'));
+        };
+
+        const errorHandler = (error: Error) => {
+          clearTimeout(confirmationTimeout);
+          this.channel!.removeListener('ack', ackHandler);
+          this.channel!.removeListener('nack', nackHandler);
+          reject(error);
+        };
+
+        this.channel!.on('ack', ackHandler);
+        this.channel!.on('nack', nackHandler);
+        this.channel!.on('error', errorHandler);
+      });
+
+      return jobIds;
+    } catch (error: any) {
+      if (error.message.includes('channel') || error.message.includes('connection')) {
+        await this.handleChannelError(error);
+        // Retry once after recovery
+        return this.publishJobsBatch(queue, payloads);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -778,6 +905,7 @@ class RabbitMQService {
       tag: consumerTag,
       handler,
       options: opts,
+      queue, // Store queue name for auto-recovery
     });
     this.consumerMetrics.activeConsumers = this.activeConsumers.size;
 
@@ -799,8 +927,12 @@ class RabbitMQService {
     let jobId: string = 'unknown';
 
     try {
-      // Parse message
-      message = JSON.parse(msg.content.toString());
+      // Parse and validate message
+      const parsed = JSON.parse(msg.content.toString());
+      if (!this.validateMessage(parsed)) {
+        throw new Error('Invalid message structure');
+      }
+      message = parsed;
       jobId = message.jobId || 'unknown';
 
       // Check if already processing (prevent duplicate processing)
@@ -855,15 +987,8 @@ class RabbitMQService {
           delay: `${retryDelay}ms`,
         });
 
-        // Update retry count in headers
-        const updatedHeaders = {
-          ...msg.properties.headers,
-          'x-retry-count': retryCount + 1,
-          'x-retry-delay': retryDelay,
-          'x-last-error': error.message,
-        };
-
         // Reject and requeue with delay
+        // Note: Retry count is tracked by RabbitMQ's redelivery mechanism
         // Note: RabbitMQ doesn't support delayed requeue natively, so we use a workaround
         // by rejecting and letting RabbitMQ handle the redelivery with backoff
         this.consumerChannel!.nack(msg, false, true); // Requeue
@@ -983,6 +1108,80 @@ class RabbitMQService {
   }
 
   /**
+   * Get comprehensive metrics for monitoring/export
+   */
+  getComprehensiveMetrics(): {
+    connection: Readonly<ConnectionMetrics>;
+    consumer: Readonly<ConsumerMetrics>;
+    queues: {
+      analyze: { depth: number; consumers: number };
+      generate: { depth: number; consumers: number };
+      archive: { depth: number; consumers: number };
+      dlq: { depth: number; consumers: number };
+    };
+    circuitBreaker: Readonly<CircuitBreakerState>;
+  } {
+    return {
+      connection: this.getMetrics(),
+      consumer: this.getConsumerMetrics(),
+      queues: {
+        analyze: { depth: 0, consumers: 0 }, // Will be populated asynchronously
+        generate: { depth: 0, consumers: 0 },
+        archive: { depth: 0, consumers: 0 },
+        dlq: { depth: 0, consumers: 0 },
+      },
+      circuitBreaker: { ...this.circuitBreaker },
+    };
+  }
+
+  /**
+   * Get queue metrics (async, call separately for real-time data)
+   */
+  async getQueueMetrics(): Promise<{
+    analyze: { depth: number; consumers: number };
+    generate: { depth: number; consumers: number };
+    archive: { depth: number; consumers: number };
+    dlq: { depth: number; consumers: number };
+  }> {
+    const [analyzeDepth, generateDepth, archiveDepth, dlqDepth] = await Promise.all([
+      this.getQueueDepth(this.QUEUES.ANALYZE),
+      this.getQueueDepth(this.QUEUES.GENERATE),
+      this.getQueueDepth(this.QUEUES.ARCHIVE),
+      this.getQueueDepth(this.QUEUES.DLQ),
+    ]);
+
+    // Count consumers per queue
+    const analyzeConsumers = Array.from(this.activeConsumers.values())
+      .filter(c => c.queue === this.QUEUES.ANALYZE).length;
+    const generateConsumers = Array.from(this.activeConsumers.values())
+      .filter(c => c.queue === this.QUEUES.GENERATE).length;
+    const archiveConsumers = Array.from(this.activeConsumers.values())
+      .filter(c => c.queue === this.QUEUES.ARCHIVE).length;
+
+    return {
+      analyze: { depth: analyzeDepth, consumers: analyzeConsumers },
+      generate: { depth: generateDepth, consumers: generateConsumers },
+      archive: { depth: archiveDepth, consumers: archiveConsumers },
+      dlq: { depth: dlqDepth, consumers: 0 },
+    };
+  }
+
+  /**
+   * Validate message structure
+   */
+  private validateMessage(message: any): message is JobMessage {
+    return (
+      typeof message === 'object' &&
+      message !== null &&
+      typeof message.jobId === 'string' &&
+      typeof message.type === 'string' &&
+      ['analyze', 'generate'].includes(message.type) &&
+      typeof message.payload === 'object' &&
+      typeof message.timestamp === 'string'
+    );
+  }
+
+  /**
    * Handle consumer channel errors
    */
   private async handleConsumerChannelError(error: Error): Promise<void> {
@@ -1011,12 +1210,13 @@ class RabbitMQService {
 
           for (const [oldTag, consumer] of consumersToRecreate) {
             try {
-              // Determine queue from consumer (we need to track this)
-              // For now, we'll need to pass queue info - this is a limitation
-              // In a production system, you'd want to store queue name with consumer
-              console.log(`Recreating consumer ${oldTag}...`);
-              // Note: We can't automatically recreate without queue name
-              // This would need to be handled by the application layer
+              // Auto-recover consumer with stored queue name
+              console.log(`Recreating consumer ${oldTag} for queue ${consumer.queue}...`);
+              await this.consume(
+                consumer.queue as 'ai.analyze' | 'ai.generate' | 'ai.archive',
+                consumer.handler,
+                consumer.options
+              );
             } catch (recreateError) {
               console.error(`Failed to recreate consumer ${oldTag}:`, recreateError);
             }

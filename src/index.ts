@@ -19,13 +19,13 @@ import cors from 'cors';
 import rateLimit from 'express-rate-limit';
 import B2 from 'backblaze-b2';
 import { v4 as uuidv4 } from 'uuid';
-import { rabbitMQ } from './services/rabbitmq';
-import { jobStatus } from './services/jobStatus';
+import { rabbitMQ } from './services/rabbitmq.js';
+import { jobStatus } from './services/jobStatus.js';
 import {
   generateIdempotencyKey,
   getExistingJobId,
   storeIdempotencyKey,
-} from './services/idempotency';
+} from './services/idempotency.js';
 
 // Types
 interface LogEntry {
@@ -294,24 +294,86 @@ app.get('/ready', async (_req: Request, res: Response) => {
     });
   }
   
-  // Optionally check B2 connection
+  // Check all dependencies
+  const checks: Record<string, string> = {};
+  let allHealthy = true;
+
+  // Check B2 connection
   try {
     await b2.authorize();
+    checks.b2 = 'ok';
+  } catch (error: any) {
+    checks.b2 = 'failed';
+    allHealthy = false;
+  }
+
+  // Check RabbitMQ connection
+  try {
+    const isRabbitMQHealthy = await rabbitMQ.isConnectionHealthy();
+    checks.rabbitmq = isRabbitMQHealthy ? 'ok' : 'failed';
+    if (!isRabbitMQHealthy) allHealthy = false;
+  } catch (error: any) {
+    checks.rabbitmq = 'failed';
+    allHealthy = false;
+  }
+
+  // Check Redis connection
+  try {
+    const { RedisService } = await import('./services/idempotency.js');
+    const isRedisHealthy = await RedisService.isHealthy();
+    checks.redis = isRedisHealthy ? 'ok' : 'failed';
+    if (!isRedisHealthy) allHealthy = false;
+  } catch (error: any) {
+    checks.redis = 'failed';
+    allHealthy = false;
+  }
+
+  if (allHealthy) {
     res.json({
       status: 'ready',
       timestamp: new Date().toISOString(),
-      checks: {
-        b2: 'ok',
+      checks,
+    });
+    return;
+  }
+  
+  log.warning('Readiness check failed', { checks }, requestId);
+  res.status(503).json({
+    status: 'not_ready',
+    timestamp: new Date().toISOString(),
+    checks,
+  });
+});
+
+// Metrics endpoint for monitoring
+app.get('/metrics', async (_req: Request, res: Response) => {
+  const requestId = (_req as any).requestId;
+  
+  try {
+    const rabbitMQMetrics = rabbitMQ.getComprehensiveMetrics();
+    const queueMetrics = await rabbitMQ.getQueueMetrics();
+    
+    // Get Redis metrics
+    const { RedisService } = await import('./services/idempotency.js');
+    const redisMetrics = RedisService.getMetrics();
+    const redisConnectionInfo = await RedisService.getConnectionInfo().catch(() => null);
+
+    res.json({
+      timestamp: new Date().toISOString(),
+      rabbitmq: {
+        ...rabbitMQMetrics,
+        queues: queueMetrics,
+      },
+      redis: {
+        ...redisMetrics,
+        connection: redisConnectionInfo,
       },
     });
   } catch (error: any) {
-    log.error('Readiness check failed', { error: error.message }, requestId);
-    res.status(503).json({
-      status: 'not_ready',
+    log.error('Failed to get metrics', { error: error.message }, requestId);
+    res.status(500).json({
+      error: 'Failed to retrieve metrics',
       timestamp: new Date().toISOString(),
-      checks: {
-        b2: 'failed',
-      },
     });
   }
 });
@@ -483,7 +545,7 @@ const gracefulShutdown = (signal: string) => {
   });
   
   // Close Redis connection
-  import('./services/idempotency').then(({ disconnectRedis }) => {
+  import('./services/idempotency.js').then(({ disconnectRedis }) => {
     disconnectRedis().catch((error) => {
       log.warning('Error closing Redis connection', { error: error.message });
     });
@@ -550,7 +612,7 @@ app.post('/v1/ai/analyze', async (req: Request, res: Response, next: NextFunctio
     // Check for existing job
     const existingJobId = await getExistingJobId(idempotencyKey);
     if (existingJobId) {
-      const existingJob = jobStatus.get(existingJobId);
+      const existingJob = await jobStatus.get(existingJobId);
       if (existingJob && existingJob.status !== 'failed') {
         log.info('Returning existing analysis job', { jobId: existingJobId }, requestId);
         const queueDepth = await rabbitMQ.getQueueDepth('ai.analyze');
@@ -570,9 +632,9 @@ app.post('/v1/ai/analyze', async (req: Request, res: Response, next: NextFunctio
     await storeIdempotencyKey(idempotencyKey, jobId);
 
     // Create job status
-    const job = jobStatus.create(jobId, 'analyze');
+    await jobStatus.create(jobId, 'analyze');
     const queueDepth = await rabbitMQ.getQueueDepth('ai.analyze');
-    job.queuePosition = queueDepth;
+    await jobStatus.update(jobId, { queuePosition: queueDepth });
 
     log.info('Analysis job created', { jobId, queueDepth, idempotencyKey }, requestId);
 
@@ -607,7 +669,7 @@ app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFuncti
     // Check for existing job
     const existingJobId = await getExistingJobId(idempotencyKey);
     if (existingJobId) {
-      const existingJob = jobStatus.get(existingJobId);
+      const existingJob = await jobStatus.get(existingJobId);
       if (existingJob && existingJob.status !== 'failed') {
         log.info('Returning existing generation job', { jobId: existingJobId }, requestId);
         const queueDepth = await rabbitMQ.getQueueDepth('ai.generate');
@@ -639,9 +701,9 @@ app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFuncti
     await storeIdempotencyKey(idempotencyKey, jobId);
 
     // Create job status
-    const job = jobStatus.create(jobId, 'generate');
+    await jobStatus.create(jobId, 'generate');
     const queueDepth = await rabbitMQ.getQueueDepth('ai.generate');
-    job.queuePosition = queueDepth;
+    await jobStatus.update(jobId, { queuePosition: queueDepth });
 
     log.info('Generation job created', { jobId, queueDepth, idempotencyKey }, requestId);
 
@@ -663,7 +725,7 @@ app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunc
   const requestId = (req as any).requestId;
 
   try {
-    const job = jobStatus.get(jobId);
+    const job = await jobStatus.get(jobId);
 
     if (!job) {
       const err: AppError = new Error('Job not found');
@@ -676,6 +738,7 @@ app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunc
     if (job.status === 'pending' && job.type) {
       const queue = job.type === 'analyze' ? 'ai.analyze' : 'ai.generate';
       const queueDepth = await rabbitMQ.getQueueDepth(queue);
+      await jobStatus.update(jobId, { queuePosition: queueDepth });
       job.queuePosition = queueDepth;
     }
 
@@ -709,7 +772,7 @@ app.post('/v1/ai/jobs/:jobId/status', async (req: Request, res: Response, next: 
       return next(err);
     }
 
-    jobStatus.setStatus(jobId, status as 'processing' | 'completed' | 'failed', result, error);
+    await jobStatus.setStatus(jobId, status as 'processing' | 'completed' | 'failed', result, error);
 
     log.info('Job status updated', { jobId, status }, requestId);
 
@@ -726,7 +789,7 @@ app.delete('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextF
   const requestId = (req as any).requestId;
 
   try {
-    const cancelled = jobStatus.cancel(jobId);
+    const cancelled = await jobStatus.cancel(jobId);
 
     if (cancelled) {
       log.info('Job cancelled', { jobId }, requestId);
