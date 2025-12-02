@@ -948,9 +948,9 @@ app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunc
       return next(err);
     }
 
-    // Update queue position if still pending
+    // Update progress and queue position if still pending or processing
     // Calculate more accurate position by considering processing jobs
-    if (job.status === 'pending' && job.type) {
+    if ((job.status === 'pending' || job.status === 'processing') && job.type) {
       const queue = job.type === 'analyze' ? 'ai.analyze' : 'ai.generate';
       const queueDepth = await rabbitMQ.getQueueDepth(queue);
       

@@ -2,6 +2,14 @@ import { RedisService, DistributedLock } from './idempotency.js';
 
 export type JobStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
 
+export interface JobProgress {
+  stage: 'queued' | 'preparing' | 'calling_api' | 'processing_response' | 'finalizing';
+  progress: number; // 0-100
+  message?: string; // Human-readable progress message
+  estimatedTimeRemaining?: number; // Estimated seconds remaining
+  lastUpdated: string; // ISO timestamp
+}
+
 export interface JobInfo {
   jobId: string;
   status: JobStatus;
@@ -16,6 +24,10 @@ export interface JobInfo {
   version?: number; // Optimistic locking version number
   messageId?: string; // RabbitMQ message ID for correlation
   deliveryTag?: number; // RabbitMQ delivery tag for tracking
+  progress?: JobProgress; // Progress tracking for long-running operations
+  retryCount?: number; // Number of retry attempts
+  apiCallDuration?: number; // Duration of API call in milliseconds
+  totalDuration?: number; // Total job duration in milliseconds
 }
 
 // TTL for job status (24 hours)
@@ -143,16 +155,75 @@ export const jobStatus = {
       createdAt: new Date().toISOString(),
     };
 
+    const now = new Date().toISOString();
     job.status = status;
     if (status === 'processing') {
-      job.startedAt = new Date().toISOString();
+      job.startedAt = job.startedAt || now;
     } else if (status === 'completed' || status === 'failed') {
-      job.completedAt = new Date().toISOString();
+      job.completedAt = now;
+      // Calculate total duration if startedAt exists
+      if (job.startedAt) {
+        job.totalDuration = new Date(now).getTime() - new Date(job.startedAt).getTime();
+      }
     }
     if (result !== undefined) job.result = result;
     if (error !== undefined) job.error = error;
     
     await saveJob(job);
+  },
+
+  /**
+   * Update job progress for long-running operations
+   */
+  async updateProgress(
+    jobId: string,
+    progress: Partial<JobProgress>
+  ): Promise<boolean> {
+    const job = await this.get(jobId);
+    if (!job) {
+      return false;
+    }
+
+    const currentProgress: JobProgress = job.progress || {
+      stage: 'queued',
+      progress: 0,
+      lastUpdated: new Date().toISOString(),
+    };
+
+    const updatedProgress: JobProgress = {
+      ...currentProgress,
+      ...progress,
+      lastUpdated: new Date().toISOString(),
+    };
+
+    job.progress = updatedProgress;
+    await saveJob(job);
+    return true;
+  },
+
+  /**
+   * Increment retry count
+   */
+  async incrementRetryCount(jobId: string): Promise<number> {
+    const job = await this.get(jobId);
+    if (!job) {
+      return 0;
+    }
+
+    job.retryCount = (job.retryCount || 0) + 1;
+    await saveJob(job);
+    return job.retryCount;
+  },
+
+  /**
+   * Record API call duration
+   */
+  async recordApiCallDuration(jobId: string, duration: number): Promise<void> {
+    const job = await this.get(jobId);
+    if (job) {
+      job.apiCallDuration = duration;
+      await saveJob(job);
+    }
   },
 
   /**

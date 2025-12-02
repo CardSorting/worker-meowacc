@@ -14,47 +14,143 @@
 import { rabbitMQ, JobMessage } from '../src/services/rabbitmq.js';
 import { jobStatus } from '../src/services/jobStatus.js';
 import { isDuplicate, markProcessed } from '../src/services/idempotency.js';
+import { createGeminiClient, GeminiClient } from '../src/services/geminiClient.js';
 import * as amqp from 'amqplib';
 
+// Initialize Gemini client
+const geminiClient = createGeminiClient();
+
 /**
- * Example: Process image analysis job
+ * Example: Process image analysis job with Gemini API
  */
-async function processAnalyzeJob(message: JobMessage): Promise<any> {
-  const { jobId, payload } = message;
+async function processAnalyzeJob(
+  message: JobMessage,
+  gemini: GeminiClient,
+  jobId: string
+): Promise<any> {
+  const { payload } = message;
   
-  console.log(`[${jobId}] Processing analyze job...`);
-  
-  // Your actual processing logic here
-  // For example, call AI API, process image, etc.
+  if (!payload.image) {
+    throw new Error('Image is required for analysis');
+  }
+
+  // Update progress: preparing
+  await jobStatus.updateProgress(jobId, {
+    stage: 'preparing',
+    progress: 10,
+    message: 'Preparing image for analysis',
+  });
+
+  const apiStartTime = Date.now();
+
+  // Call Gemini API with progress tracking
+  const analysis = await gemini.analyzeImage(
+    payload.image,
+    payload.prompt || 'Analyze this image and provide a detailed description suitable for image transformation.',
+    {
+      onProgress: async (progress) => {
+        // Update progress based on stage
+        let progressPercent = 10;
+        if (progress.stage === 'calling_api') {
+          progressPercent = 30;
+        } else if (progress.stage === 'processing_response') {
+          progressPercent = 70;
+        } else if (progress.stage === 'finalizing') {
+          progressPercent = 90;
+        }
+
+        await jobStatus.updateProgress(jobId, {
+          stage: progress.stage as any,
+          progress: progressPercent,
+          message: progress.message,
+        });
+      },
+    }
+  );
+
+  const apiCallDuration = Date.now() - apiStartTime;
+  await jobStatus.recordApiCallDuration(jobId, apiCallDuration);
+
+  // Update progress: completed
+  await jobStatus.updateProgress(jobId, {
+    stage: 'finalizing',
+    progress: 100,
+    message: 'Analysis completed',
+  });
+
   const result = {
-    analysis: 'example analysis result',
+    analysis,
     confidence: 0.95,
     processedAt: new Date().toISOString(),
+    apiCallDuration,
   };
-  
-  // Simulate processing time
-  await new Promise(resolve => setTimeout(resolve, 1000));
   
   return result;
 }
 
 /**
- * Example: Process image generation job
+ * Example: Process image generation job with Gemini API
  */
-async function processGenerateJob(message: JobMessage): Promise<any> {
-  const { jobId, payload } = message;
+async function processGenerateJob(
+  message: JobMessage,
+  gemini: GeminiClient,
+  jobId: string
+): Promise<any> {
+  const { payload } = message;
   
-  console.log(`[${jobId}] Processing generate job...`);
-  
-  // Your actual processing logic here
-  // For example, call AI API, generate image, etc.
+  if (!payload.image || !payload.prompt) {
+    throw new Error('Image and prompt are required for generation');
+  }
+
+  // Update progress: preparing
+  await jobStatus.updateProgress(jobId, {
+    stage: 'preparing',
+    progress: 10,
+    message: 'Preparing image for generation',
+  });
+
+  const apiStartTime = Date.now();
+
+  // Call Gemini API with progress tracking
+  const generatedImage = await gemini.generateImage(
+    payload.image,
+    payload.prompt,
+    {
+      onProgress: async (progress) => {
+        // Update progress based on stage
+        let progressPercent = 10;
+        if (progress.stage === 'calling_api') {
+          progressPercent = 30;
+        } else if (progress.stage === 'processing_response') {
+          progressPercent = 70;
+        } else if (progress.stage === 'finalizing') {
+          progressPercent = 90;
+        }
+
+        await jobStatus.updateProgress(jobId, {
+          stage: progress.stage as any,
+          progress: progressPercent,
+          message: progress.message,
+        });
+      },
+    }
+  );
+
+  const apiCallDuration = Date.now() - apiStartTime;
+  await jobStatus.recordApiCallDuration(jobId, apiCallDuration);
+
+  // Update progress: completed
+  await jobStatus.updateProgress(jobId, {
+    stage: 'finalizing',
+    progress: 100,
+    message: 'Image generation completed',
+  });
+
   const result = {
-    imageUrl: 'https://example.com/generated-image.png',
+    image: generatedImage,
     generatedAt: new Date().toISOString(),
+    apiCallDuration,
   };
-  
-  // Simulate processing time
-  await new Promise(resolve => setTimeout(resolve, 2000));
   
   return result;
 }
@@ -101,12 +197,19 @@ async function handleJobMessage(
         return;
       }
 
+      // Update progress: queued -> processing
+      await jobStatus.updateProgress(jobId, {
+        stage: 'queued',
+        progress: 5,
+        message: 'Job queued and ready to process',
+      });
+
       // Process based on job type
       let result: any;
       if (type === 'analyze') {
-        result = await processAnalyzeJob(message);
+        result = await processAnalyzeJob(message, geminiClient, jobId);
       } else if (type === 'generate') {
-        result = await processGenerateJob(message);
+        result = await processGenerateJob(message, geminiClient, jobId);
       } else {
         throw new Error(`Unknown job type: ${type}`);
       }
@@ -130,6 +233,18 @@ async function handleJobMessage(
   } catch (error: any) {
     console.error(`[${jobId}] Job processing failed:`, error.message, { correlationId });
 
+    // Update progress to show error
+    await jobStatus.updateProgress(jobId, {
+      stage: 'finalizing',
+      progress: 0,
+      message: `Error: ${error.message}`,
+    }).catch(() => {
+      // Ignore progress update errors
+    });
+
+    // Increment retry count
+    const retryCount = await jobStatus.incrementRetryCount(jobId);
+
     // Error handling:
     // - If lock acquisition fails, the error will be thrown
     // - If processing fails, status is automatically set to 'failed'
@@ -137,15 +252,27 @@ async function handleJobMessage(
 
     // Determine if error is retryable
     const isRetryable = isRetryableError(error);
-    const retryCount = (rawMessage.properties.headers?.['x-retry-count'] || 0) as number;
+    const messageRetryCount = (rawMessage.properties.headers?.['x-retry-count'] || 0) as number;
     const maxRetries = 3;
 
-    if (isRetryable && retryCount < maxRetries) {
-      console.log(`[${jobId}] Retryable error, will requeue (${retryCount + 1}/${maxRetries})`);
+    // Check if error is from Gemini API and has retryable flag
+    const geminiRetryable = error.retryable !== false && (
+      error.code === 'RATE_LIMIT_EXCEEDED' ||
+      error.code === 'ETIMEDOUT' ||
+      error.status >= 500
+    );
+
+    if ((isRetryable || geminiRetryable) && messageRetryCount < maxRetries && retryCount <= maxRetries) {
+      console.log(`[${jobId}] Retryable error, will requeue (${messageRetryCount + 1}/${maxRetries}, job retry: ${retryCount})`);
       // Don't acknowledge - let RabbitMQ handle requeue
       throw error; // Throw to trigger RabbitMQ retry logic
     } else {
-      console.error(`[${jobId}] Non-retryable error or max retries exceeded, sending to DLQ`);
+      console.error(`[${jobId}] Non-retryable error or max retries exceeded, sending to DLQ`, {
+        messageRetryCount,
+        jobRetryCount: retryCount,
+        errorCode: error.code,
+        errorStatus: error.status,
+      });
       // Don't acknowledge - will go to DLQ
       throw error;
     }
