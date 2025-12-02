@@ -157,6 +157,11 @@ export async function ensureJobExists(
     }
   }
   
+  // Ensure job exists (should always be defined at this point)
+  if (!job) {
+    throw new Error(`Job ${jobId} not found after ensureJobExists`);
+  }
+  
   return job;
 }
 

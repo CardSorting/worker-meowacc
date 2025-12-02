@@ -3,9 +3,9 @@
  * Factory for creating output sections based on intensity
  */
 
-import type { InfographicVariant, InfographicIntensity } from '../../../../../types/prompts';
-import { createLevel1OutputSection } from './level1';
-import { createLevel2OutputSection } from './level2';
+import type { InfographicVariant, InfographicIntensity } from '../../../../../types/prompts.js';
+import { createLevel1OutputSection } from './level1.js';
+import { createLevel2OutputSection } from './level2.js';
 
 /**
  * Creates the appropriate output section based on intensity

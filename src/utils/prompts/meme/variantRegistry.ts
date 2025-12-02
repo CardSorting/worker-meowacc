@@ -3,7 +3,7 @@
  * Centralized registry for meme variant metadata and display information
  */
 
-import { MemeVariant } from '../types';
+import { MemeVariant } from '../types.js';
 
 /**
  * Meme variant display names

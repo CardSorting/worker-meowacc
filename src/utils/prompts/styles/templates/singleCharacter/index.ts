@@ -3,7 +3,7 @@
  * Main export for all single character meme templates
  */
 
-import { SingleCharacterTemplateFactory } from './factory';
+import { SingleCharacterTemplateFactory } from './factory.js';
 
 /**
  * All single character meme templates
@@ -14,5 +14,5 @@ export const SINGLE_CHARACTER_TEMPLATES = SingleCharacterTemplateFactory.getAllT
 /**
  * Re-export factory for advanced usage
  */
-export { SingleCharacterTemplateFactory } from './factory';
+export { SingleCharacterTemplateFactory } from './factory.js';
 

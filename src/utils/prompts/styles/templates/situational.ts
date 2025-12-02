@@ -3,7 +3,7 @@
  * Memes that show a character in a specific situation or context
  */
 
-import type { MemeVariant } from '../../types';
+import type { MemeVariant } from '../../types.js';
 
 export const SITUATIONAL_TEMPLATES: Readonly<Partial<Record<MemeVariant, string>>> = {
   'this-is-fine': `THIS IS FINE FORMAT:

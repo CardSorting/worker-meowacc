@@ -4,8 +4,8 @@
  * Uses base utilities to avoid circular dependencies
  */
 
-import { MemeVariant } from '../types';
-import { selectVariantWithVariety, selectPureRandomVariant as baseSelectPureRandom } from './baseVariantSelector';
+import { MemeVariant } from '../types.js';
+import { selectVariantWithVariety, selectPureRandomVariant as baseSelectPureRandom } from './baseVariantSelector.js';
 
 /**
  * Selects a random variant with variety management

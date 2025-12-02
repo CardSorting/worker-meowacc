@@ -3,10 +3,10 @@
  * Handles prompt generation for manga panel mode
  */
 
-import { InfographicVariant } from '../../types/prompts';
-import { MangaPanelConfig } from '../../types/prompts';
-import { PromptFactory } from '../prompts/factory';
-import { validatePromptMode } from './promptValidation';
+import { InfographicVariant } from '../../types/prompts.js';
+import { MangaPanelConfig } from '../../types/prompts.js';
+import { PromptFactory } from '../prompts/factory.js';
+import { validatePromptMode } from './promptValidation.js';
 
 /**
  * Generates manga panel-specific instructions based on configuration

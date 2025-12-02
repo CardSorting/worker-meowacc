@@ -3,8 +3,8 @@
  * Animal-based single character memes
  */
 
-import type { MemeVariant } from '../../../types';
-import { BaseTemplateBuilder, type TemplateMetadata } from './base';
+import type { MemeVariant } from '../../../types.js';
+import { BaseTemplateBuilder, type TemplateMetadata } from './base.js';
 
 /**
  * Animal memes templates builder

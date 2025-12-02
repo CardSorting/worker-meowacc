@@ -3,7 +3,7 @@
  * Memes that involve choices, buttons, or interactive elements
  */
 
-import type { MemeVariant } from '../../types';
+import type { MemeVariant } from '../../types.js';
 
 export const INTERACTIVE_TEMPLATES: Readonly<Partial<Record<MemeVariant, string>>> = {
   'two-buttons': `TWO BUTTONS FORMAT:

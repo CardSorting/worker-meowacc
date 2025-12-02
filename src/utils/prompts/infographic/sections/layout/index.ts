@@ -3,9 +3,9 @@
  * Factory for creating layout sections based on intensity
  */
 
-import type { InfographicVariant, InfographicIntensity } from '../../../../../types/prompts';
-import { createLevel1LayoutSection } from './level1';
-import { createLevel2LayoutSection } from './level2';
+import type { InfographicVariant, InfographicIntensity } from '../../../../../types/prompts.js';
+import { createLevel1LayoutSection } from './level1.js';
+import { createLevel2LayoutSection } from './level2.js';
 
 /**
  * Creates the appropriate layout section based on intensity

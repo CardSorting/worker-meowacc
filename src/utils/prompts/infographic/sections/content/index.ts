@@ -3,9 +3,9 @@
  * Factory for creating content sections based on intensity
  */
 
-import type { InfographicVariant, InfographicIntensity } from '../../../../../types/prompts';
-import { createLevel1ContentSection } from './level1';
-import { createLevel2ContentSection } from './level2';
+import type { InfographicVariant, InfographicIntensity } from '../../../../../types/prompts.js';
+import { createLevel1ContentSection } from './level1.js';
+import { createLevel2ContentSection } from './level2.js';
 
 /**
  * Creates the appropriate content section based on intensity

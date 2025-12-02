@@ -45,16 +45,14 @@ echo ""
 echo -e "${YELLOW}Setting GCP project to ${GCP_PROJECT_ID}...${NC}"
 gcloud config set project "$GCP_PROJECT_ID"
 
-# Build and push image
+# Build and push image using Cloud Build (cloudbuild.yaml handles tagging)
 echo -e "${YELLOW}Building and pushing Docker image...${NC}"
 gcloud builds submit \
-  --tag "gcr.io/${GCP_PROJECT_ID}/meowacc-worker:latest" \
-  --tag "gcr.io/${GCP_PROJECT_ID}/meowacc-worker:$(git rev-parse --short HEAD)" \
   --config worker/cloudbuild.yaml \
   --substitutions SHORT_SHA=$(git rev-parse --short HEAD),BRANCH_NAME=$(git branch --show-current)
 
-# Deploy to Cloud Run
-echo -e "${YELLOW}Deploying to Cloud Run...${NC}"
+# Deploy to Cloud Run with pre-flight optimizations
+echo -e "${YELLOW}Deploying to Cloud Run with pre-flight optimizations...${NC}"
 gcloud run deploy meowacc-worker \
   --image "gcr.io/${GCP_PROJECT_ID}/meowacc-worker:latest" \
   --platform managed \
@@ -67,11 +65,8 @@ gcloud run deploy meowacc-worker \
   --min-instances 1 \
   --concurrency 1 \
   --port 8080 \
-  --health-check-path /health \
-  --set-env-vars "CLOUDAMQP_URL=${CLOUDAMQP_URL}" \
-  --set-env-vars "REDIS_URL=${REDIS_URL}" \
-  --set-env-vars "GEMINI_API_KEY=${GEMINI_API_KEY}" \
-  --set-env-vars "NODE_ENV=production"
+  --cpu-boost \
+  --set-env-vars "CLOUDAMQP_URL=${CLOUDAMQP_URL},REDIS_URL=${REDIS_URL},GEMINI_API_KEY=${GEMINI_API_KEY},NODE_ENV=production"
 
 echo ""
 echo -e "${GREEN}✅ Worker service deployed successfully!${NC}"

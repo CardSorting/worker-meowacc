@@ -3,7 +3,7 @@
  * Validates that prompts contain mode-specific indicators
  */
 
-import { ModeType } from '../../types/prompts';
+import { ModeType } from '../../types/prompts.js';
 
 /**
  * Validates that a prompt contains mode-specific indicators

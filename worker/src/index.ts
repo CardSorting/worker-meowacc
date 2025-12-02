@@ -211,7 +211,7 @@ async function processAnalyzeJob(
           }
 
           await jobStatus.updateProgress(jobId, {
-            stage: progress.stage as any,
+            stage: progress.stage,
             progress: progressPercent,
             message: progress.message,
           });
@@ -338,7 +338,7 @@ async function processGenerateJob(
           }
 
           await jobStatus.updateProgress(jobId, {
-            stage: progress.stage as any,
+            stage: progress.stage,
             progress: progressPercent,
             message: progress.message,
           });

@@ -3,9 +3,9 @@
  * Builds prompts for manga panel transformations
  */
 
-import { BasePromptBuilder } from './BasePromptBuilder';
-import { InfographicVariant } from '../../../types/prompts';
-import { StyleFactory } from '../styles/factory';
+import { BasePromptBuilder } from './BasePromptBuilder.js';
+import { InfographicVariant } from '../../../types/prompts.js';
+import { StyleFactory } from '../styles/factory.js';
 
 export class MangaPanelPromptBuilder extends BasePromptBuilder {
   private variant: InfographicVariant;

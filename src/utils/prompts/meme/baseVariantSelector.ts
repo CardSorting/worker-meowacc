@@ -4,15 +4,15 @@
  * Used by both random and content-aware selectors to avoid circular dependencies
  */
 
-import { MemeVariant } from '../types';
-import { MemeTemplateFactory } from '../styles/templates/factory';
-import { selectFromWeighted, createWeightedVariants } from './weightedSelection';
+import { MemeVariant } from '../types.js';
+import { MemeTemplateFactory } from '../styles/templates/factory.js';
+import { selectFromWeighted, createWeightedVariants } from './weightedSelection.js';
 import {
   calculateVarietyWeight,
   getRecentVariantsToAvoid,
   recordVariantUsage,
   shouldApplyVariety,
-} from './varietyWeights';
+} from './varietyWeights.js';
 
 /**
  * Gets all available variants (excluding 'random' and 'classic')

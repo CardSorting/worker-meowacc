@@ -3,7 +3,7 @@
  * Creates output sections for Level 1 (Children's Educational Poster) infographics
  */
 
-import type { InfographicVariant } from '../../../../../types/prompts';
+import type { InfographicVariant } from '../../../../../types/prompts.js';
 
 /**
  * Gets the display name for a variant

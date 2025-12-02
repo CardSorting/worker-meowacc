@@ -3,7 +3,7 @@
  * Memes that compare two or more options/situations
  */
 
-import type { MemeVariant } from '../../types';
+import type { MemeVariant } from '../../types.js';
 
 export const COMPARISON_TEMPLATES: Readonly<Partial<Record<MemeVariant, string>>> = {
   drake: `DRAKE POINTING FORMAT:

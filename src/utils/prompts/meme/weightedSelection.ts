@@ -4,7 +4,7 @@
  * No dependencies on other meme modules to avoid circular dependencies
  */
 
-import { MemeVariant } from '../types';
+import { MemeVariant } from '../types.js';
 
 /**
  * Weighted item for selection

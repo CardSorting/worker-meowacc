@@ -3,13 +3,13 @@
  * Combines all single character meme template categories
  */
 
-import type { MemeVariant } from '../../../types';
-import { CLASSIC_MEMES_TEMPLATES } from './classicMemes';
-import { PEPE_VARIANTS_TEMPLATES } from './pepeVariants';
-import { MODERN_MEMES_TEMPLATES } from './modernMemes';
-import { RAGE_COMICS_TEMPLATES } from './rageComics';
-import { ANIMAL_MEMES_TEMPLATES } from './animalMemes';
-import { CHARACTER_MEMES_TEMPLATES } from './characterMemes';
+import type { MemeVariant } from '../../../types.js';
+import { CLASSIC_MEMES_TEMPLATES } from './classicMemes.js';
+import { PEPE_VARIANTS_TEMPLATES } from './pepeVariants.js';
+import { MODERN_MEMES_TEMPLATES } from './modernMemes.js';
+import { RAGE_COMICS_TEMPLATES } from './rageComics.js';
+import { ANIMAL_MEMES_TEMPLATES } from './animalMemes.js';
+import { CHARACTER_MEMES_TEMPLATES } from './characterMemes.js';
 
 /**
  * Single Character Template Factory

@@ -86,7 +86,7 @@ export interface GeminiConfig {
 export interface GeminiCallOptions {
   timeout?: number;
   retryOnRateLimit?: boolean;
-  onProgress?: (progress: { stage: string; message?: string }) => void;
+  onProgress?: (progress: { stage: 'queued' | 'preparing' | 'calling_api' | 'processing_response' | 'finalizing'; message?: string }) => void;
 }
 
 export interface GeminiError extends Error {

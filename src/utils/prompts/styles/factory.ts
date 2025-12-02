@@ -3,14 +3,14 @@
  * Factory pattern for creating style configurations with modern TypeScript
  */
 
-import type { InfographicVariant } from '../../../types/prompts';
-import type { StyleConfig, StandardStyleConfig } from '../types';
+import type { InfographicVariant } from '../../../types/prompts.js';
+import type { StyleConfig, StandardStyleConfig } from '../types.js';
 import {
   KAWAII_STYLE_CONFIG,
   NEKOMIMI_STYLE_CONFIG,
   Y2K_SPARKLE_STYLE_CONFIG,
   MEME_STYLE_CONFIG,
-} from './index';
+} from './index.js';
 
 /**
  * Style variant type

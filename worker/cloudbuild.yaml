@@ -8,16 +8,25 @@ options:
   logging: CLOUD_LOGGING_ONLY
   # Set substitution variables
   substitutionOption: 'ALLOW_LOOSE'
+  # Enable BuildKit for faster builds with cache mounts
+  env:
+    - 'DOCKER_BUILDKIT=1'
+    - 'COMPOSE_DOCKER_CLI_BUILD=1'
 
 steps:
   # Build the container image with build args for cache optimization
+  # Enable BuildKit for faster builds with cache mounts
   - name: 'gcr.io/cloud-builders/docker'
     id: 'build-image'
+    env:
+      - 'DOCKER_BUILDKIT=1'
     args:
       - 'build'
       - '--tag=gcr.io/$PROJECT_ID/meowacc-worker:$SHORT_SHA'
       - '--tag=gcr.io/$PROJECT_ID/meowacc-worker:latest'
       - '--cache-from=gcr.io/$PROJECT_ID/meowacc-worker:latest'
+      - '--progress=plain'
+      - '--no-cache=false'
       - '-f'
       - 'worker/Dockerfile'
       - '.'
@@ -37,45 +46,9 @@ steps:
     waitFor: ['build-image']
     timeout: '600s'
     
-  # Deploy container image to Cloud Run with best practices for workers
-  # Optimized for pre-flight checks and cold start performance
-  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
-    id: 'deploy-cloud-run'
-    entrypoint: gcloud
-    args:
-      - 'run'
-      - 'deploy'
-      - 'meowacc-worker'
-      - '--image=gcr.io/$PROJECT_ID/meowacc-worker:$SHORT_SHA'
-      - '--region=us-central1'
-      - '--platform=managed'
-      - '--no-allow-unauthenticated'  # Workers should be authenticated
-      - '--memory=2Gi'  # More memory for AI processing
-      - '--cpu=2'  # More CPU for AI processing
-      - '--timeout=900s'  # 15 minutes (longer for AI jobs)
-      - '--max-instances=10'
-      - '--min-instances=1'  # Keep at least 1 instance running (important for workers)
-      - '--concurrency=1'  # Process one request at a time per instance
-      - '--port=8080'
-      # Health check configuration (optimized for pre-flight)
-      - '--health-check-path=/health'
-      # Startup probe (pre-flight check) - fast timeout for quick startup
-      - '--startup-cpu-boost'  # Boost CPU during startup for faster initialization
-      # Readiness probe configuration
-      - '--readiness-path=/ready'
-      - '--readiness-timeout=2'  # 2 second timeout (optimized for pre-flight)
-      - '--readiness-interval=5'  # Check every 5 seconds
-      - '--readiness-failure-threshold=3'  # 3 failures before marking not ready
-      - '--readiness-success-threshold=1'  # 1 success to mark ready
-      # Liveness probe configuration
-      - '--liveness-path=/health'
-      - '--liveness-timeout=2'  # 2 second timeout
-      - '--liveness-interval=30'  # Check every 30 seconds
-      - '--liveness-failure-threshold=3'  # 3 failures before restart
-      # Revision annotations for better tracking
-      - '--revision-annotations=commit-sha=$SHORT_SHA,commit-branch=$BRANCH_NAME'
-    waitFor: ['push-sha-tag', 'push-latest-tag']
-    timeout: '600s'
+  # Note: Deployment is handled by deploy.sh script which sets required environment variables
+  # This build only creates and pushes the Docker image
+  # To deploy, run: ./worker/deploy.sh (requires CLOUDAMQP_URL, REDIS_URL, GEMINI_API_KEY)
 
 images:
   - 'gcr.io/$PROJECT_ID/meowacc-worker:$SHORT_SHA'

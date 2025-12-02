@@ -4,9 +4,9 @@
  * Prevents repetition and ensures fair distribution over time
  */
 
-import { MemeVariant } from '../types';
-import { MEME_VARIANT_CATEGORIES, getMemeVariantCategory } from './variantRegistry';
-import { MemeTemplateFactory } from '../styles/templates/factory';
+import { MemeVariant } from '../types.js';
+import { MEME_VARIANT_CATEGORIES, getMemeVariantCategory } from './variantRegistry.js';
+import { MemeTemplateFactory } from '../styles/templates/factory.js';
 
 /**
  * Usage history entry for a variant

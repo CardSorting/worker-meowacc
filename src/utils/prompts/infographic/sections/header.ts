@@ -3,7 +3,7 @@
  * Creates header sections for infographic prompts
  */
 
-import type { InfographicVariant, InfographicIntensity } from '../../../../types/prompts';
+import type { InfographicVariant, InfographicIntensity } from '../../../../types/prompts.js';
 
 /**
  * Creates the header section for infographic prompts

@@ -3,7 +3,7 @@
  * Type-safe definitions for prompt system
  */
 
-import type { InfographicVariant } from '../../types/prompts';
+import type { InfographicVariant } from '../../types/prompts.js';
 
 /**
  * Style variant type

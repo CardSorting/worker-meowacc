@@ -3,7 +3,7 @@
  * Common interface and utilities for single character meme templates
  */
 
-import type { MemeVariant } from '../../../types';
+import type { MemeVariant } from '../../../types.js';
 
 /**
  * Template metadata structure

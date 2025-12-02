@@ -4,11 +4,14 @@
 FROM node:18-slim AS builder
 
 # Install build dependencies (minimal set for faster builds)
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Add timeout and retry logic to prevent hanging
+RUN apt-get update --quiet=2 && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     python3 \
     make \
     g++ \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
 
 # Set working directory
 WORKDIR /app
@@ -18,15 +21,26 @@ COPY package*.json ./
 COPY tsconfig.json ./
 
 # Install all dependencies (including dev dependencies for build)
-# Use npm ci for faster, reproducible builds
-RUN npm ci --prefer-offline --no-audit
+# Use BuildKit cache mount for faster rebuilds (if supported)
+# Use npm ci for faster, more reliable builds
+# Add progress=false and loglevel=error to prevent hanging
+# Configure npm registry timeout to prevent hanging
+RUN --mount=type=cache,target=/root/.npm \
+    bash -c "npm config set fetch-timeout 300000 && \
+    npm config set fetch-retries 3 && \
+    npm config set fetch-retry-mintimeout 10000 && \
+    npm config set fetch-retry-maxtimeout 60000 && \
+    (npm ci --no-audit --no-fund --progress=false --loglevel=error || \
+     (echo 'npm ci failed, falling back to npm install' && \
+      npm install --no-audit --no-fund --progress=false --loglevel=error))"
 
 # Copy source code (both worker and shared services)
 COPY worker ./worker
 COPY src ./src
 
 # Build TypeScript (optimized for production)
-RUN npm run build
+# Add proper error handling to prevent hanging
+RUN bash -c "npm run build || (echo 'Build failed' && exit 1)"
 
 # Stage 2: Production stage
 # Optimized for Cloud Run cold start and pre-flight checks
@@ -43,9 +57,19 @@ COPY package*.json ./
 
 # Install only production dependencies
 # Optimized for faster installs and smaller image
-RUN npm ci --omit=dev --prefer-offline --no-audit --no-fund && \
+# Use BuildKit cache mount for faster rebuilds (if supported)
+# Use npm ci for faster, more reliable builds
+# Configure npm registry timeout to prevent hanging
+RUN --mount=type=cache,target=/root/.npm \
+    bash -c "npm config set fetch-timeout 300000 && \
+    npm config set fetch-retries 3 && \
+    npm config set fetch-retry-mintimeout 10000 && \
+    npm config set fetch-retry-maxtimeout 60000 && \
+    (npm ci --omit=dev --no-audit --no-fund --progress=false --loglevel=error || \
+     (echo 'npm ci failed, falling back to npm install' && \
+      npm install --omit=dev --no-audit --no-fund --progress=false --loglevel=error)) && \
     npm cache clean --force && \
-    rm -rf /tmp/*
+    rm -rf /tmp/*"
 
 # Copy built application from builder stage
 COPY --from=builder /app/dist ./dist

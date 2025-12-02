@@ -4,16 +4,16 @@
  * Modernized with better type safety and error handling
  */
 
-import type { ModeType, InfographicVariant, InfographicIntensity } from '../../types/prompts';
-import type { PromptOptions } from './types';
-import { MemeVariant } from './types';
+import type { ModeType, InfographicVariant, InfographicIntensity } from '../../types/prompts.js';
+import type { PromptOptions } from './types.js';
+import { MemeVariant } from './types.js';
 import {
   SocialMediaPromptBuilder,
   RegularImagePromptBuilder,
   InfographicPromptBuilder,
   MangaPanelPromptBuilder,
   MemeModePromptBuilder,
-} from './builders';
+} from './builders/index.js';
 
 /**
  * Prompt Factory

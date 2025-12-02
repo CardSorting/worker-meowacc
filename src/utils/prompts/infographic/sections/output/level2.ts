@@ -3,7 +3,7 @@
  * Creates output sections for Level 2 (Chaotic Corporate × Gyaru Cat Girl) infographics
  */
 
-import type { InfographicVariant } from '../../../../../types/prompts';
+import type { InfographicVariant } from '../../../../../types/prompts.js';
 
 /**
  * Gets the display name for a variant

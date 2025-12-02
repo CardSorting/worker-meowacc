@@ -3,10 +3,10 @@
  * Handles prompt generation for standard mode
  */
 
-import { detectSocialMediaFromLog, detectSocialMediaFromPrompt } from '../socialMediaDetector';
-import { PromptFactory } from '../prompts/factory';
-import { enhanceCustomPrompt } from '../promptEnhancer';
-import { validatePromptMode } from './promptValidation';
+import { detectSocialMediaFromLog, detectSocialMediaFromPrompt } from '../socialMediaDetector.js';
+import { PromptFactory } from '../prompts/factory.js';
+import { enhanceCustomPrompt } from '../promptEnhancer.js';
+import { validatePromptMode } from './promptValidation.js';
 
 export interface StandardHandlerOptions {
   customPrompt?: string;

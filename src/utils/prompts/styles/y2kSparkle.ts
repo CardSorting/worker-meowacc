@@ -3,10 +3,10 @@
  * Maximum sparkle variant with enhanced effects
  */
 
-import { Y2K_SPARKLE_AESTHETIC as Y2K_SPARKLE_AESTHETIC_SECTION } from '../sections/aesthetic';
-import { ANIME_CAT_GIRL_TRANSFORMATION, CHIBI_ANIME_CAT_GIRL_TRANSFORMATION } from '../sections/transformation';
-import type { StandardStyleConfig } from '../types';
-import { SparkleIntensity } from '../types';
+import { Y2K_SPARKLE_AESTHETIC as Y2K_SPARKLE_AESTHETIC_SECTION } from '../sections/aesthetic.js';
+import { ANIME_CAT_GIRL_TRANSFORMATION, CHIBI_ANIME_CAT_GIRL_TRANSFORMATION } from '../sections/transformation.js';
+import type { StandardStyleConfig } from '../types.js';
+import { SparkleIntensity } from '../types.js';
 
 export const Y2K_SPARKLE_AESTHETIC = Y2K_SPARKLE_AESTHETIC_SECTION;
 

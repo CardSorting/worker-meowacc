@@ -3,10 +3,10 @@
  * Handles prompt generation for infographic mode
  */
 
-import { InfographicVariant, InfographicIntensity } from '../../types/prompts';
-import { LayoutAnalysis, analyzeLayout, getLayoutRecommendations } from '../layoutAnalyzer';
-import { PromptFactory } from '../prompts/factory';
-import { validatePromptMode } from './promptValidation';
+import { InfographicVariant, InfographicIntensity } from '../../types/prompts.js';
+import { LayoutAnalysis, analyzeLayout, getLayoutRecommendations } from '../layoutAnalyzer.js';
+import { PromptFactory } from '../prompts/factory.js';
+import { validatePromptMode } from './promptValidation.js';
 
 /**
  * Generates adaptive layout-specific instructions based on analysis

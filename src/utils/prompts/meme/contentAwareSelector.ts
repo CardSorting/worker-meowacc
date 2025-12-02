@@ -3,11 +3,11 @@
  * Analyzes content to intelligently select appropriate meme variants for automation
  */
 
-import { MemeVariant } from '../types';
-import { MEME_VARIANT_CATEGORIES, getMemeVariantCategory } from './variantRegistry';
-import { MemeTemplateFactory } from '../styles/templates/factory';
-import { selectFromWeighted } from './weightedSelection';
-import { selectVariantWithVariety } from './baseVariantSelector';
+import { MemeVariant } from '../types.js';
+import { MEME_VARIANT_CATEGORIES, getMemeVariantCategory } from './variantRegistry.js';
+import { MemeTemplateFactory } from '../styles/templates/factory.js';
+import { selectFromWeighted } from './weightedSelection.js';
+import { selectVariantWithVariety } from './baseVariantSelector.js';
 import {
   calculateVarietyWeight,
   recordVariantUsage,
@@ -15,7 +15,7 @@ import {
   getRecentCategories,
   getHistorySize,
   getDistributionStats,
-} from './varietyWeights';
+} from './varietyWeights.js';
 
 /**
  * Content analysis result for meme variant selection

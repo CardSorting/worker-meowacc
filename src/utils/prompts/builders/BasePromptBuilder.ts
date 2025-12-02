@@ -4,7 +4,7 @@
  * Modernized with better type safety
  */
 
-import type { IPromptBuilder } from '../types';
+import type { IPromptBuilder } from '../types.js';
 
 /**
  * Base Prompt Builder

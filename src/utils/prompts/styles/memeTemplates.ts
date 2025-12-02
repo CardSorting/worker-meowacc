@@ -10,8 +10,8 @@
  * @see templates/factory.ts - MemeTemplateFactory for accessing templates
  */
 
-import type { MemeVariant } from '../types';
-import { MemeTemplateFactory } from './templates/factory';
+import type { MemeVariant } from '../types.js';
+import { MemeTemplateFactory } from './templates/factory.js';
 
 /**
  * Meme template descriptions
@@ -58,4 +58,4 @@ export function getRandomMemeVariantIncludingClassic(): MemeVariant {
 }
 
 // Re-export factory for direct access
-export { MemeTemplateFactory } from './templates/factory';
+export { MemeTemplateFactory } from './templates/factory.js';

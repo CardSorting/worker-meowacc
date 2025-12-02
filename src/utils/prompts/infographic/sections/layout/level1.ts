@@ -3,7 +3,7 @@
  * Creates layout sections for Level 1 (Children's Educational Poster) infographics
  */
 
-import type { InfographicVariant } from '../../../../../types/prompts';
+import type { InfographicVariant } from '../../../../../types/prompts.js';
 
 /**
  * Creates the layout section for Level 1 infographics

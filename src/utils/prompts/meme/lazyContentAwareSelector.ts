@@ -8,8 +8,8 @@
  * import back to variantResolver, breaking the cycle.
  */
 
-import { MemeVariant } from '../types';
-import { selectContentAwareVariant } from './contentAwareSelector';
+import { MemeVariant } from '../types.js';
+import { selectContentAwareVariant } from './contentAwareSelector.js';
 
 /**
  * Type definition for content-aware selector module

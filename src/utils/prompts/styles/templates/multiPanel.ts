@@ -3,7 +3,7 @@
  * Memes with multiple panels showing progression or comparison
  */
 
-import type { MemeVariant } from '../../types';
+import type { MemeVariant } from '../../types.js';
 
 export const MULTI_PANEL_TEMPLATES: Readonly<Partial<Record<MemeVariant, string>>> = {
   'expanding-brain': `EXPANDING BRAIN FORMAT:

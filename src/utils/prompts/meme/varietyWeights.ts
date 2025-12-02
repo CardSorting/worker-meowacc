@@ -4,8 +4,8 @@
  * Separated to avoid circular dependencies
  */
 
-import { MemeVariant } from '../types';
-import { getVarietyManager } from './varietyManager';
+import { MemeVariant } from '../types.js';
+import { getVarietyManager } from './varietyManager.js';
 
 /**
  * Calculates variety-adjusted weight for a variant

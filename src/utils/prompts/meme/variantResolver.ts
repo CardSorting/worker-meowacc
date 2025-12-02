@@ -4,9 +4,9 @@
  * Delegates selection to specialized modules for better separation of concerns
  */
 
-import { MemeVariant } from '../types';
-import { selectRandomVariantWithVariety } from './randomVariantSelector';
-import { getContentAwareSelector } from './lazyContentAwareSelector';
+import { MemeVariant } from '../types.js';
+import { selectRandomVariantWithVariety } from './randomVariantSelector.js';
+import { getContentAwareSelector } from './lazyContentAwareSelector.js';
 
 /**
  * Resolves meme variant to a specific format

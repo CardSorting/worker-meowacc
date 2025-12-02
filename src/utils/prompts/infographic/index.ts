@@ -3,5 +3,5 @@
  * Centralized exports for infographic-related functionality
  */
 
-export * from './sections';
+export * from './sections/index.js';
 

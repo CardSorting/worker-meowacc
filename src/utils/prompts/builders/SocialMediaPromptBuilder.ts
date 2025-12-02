@@ -3,15 +3,15 @@
  * Builds prompts for social media post transformations
  */
 
-import { BasePromptBuilder } from './BasePromptBuilder';
+import { BasePromptBuilder } from './BasePromptBuilder.js';
 import {
   TEXT_PRESERVATION_SECTION,
   UI_STRUCTURE_PRESERVATION,
   HASHTAG_ADDITION,
   TRANSFORMATION_CONSISTENCY,
   QUALITY_ASSURANCE_CHECKLIST,
-} from '../sections';
-import { ANIME_CAT_GIRL_TRANSFORMATION } from '../sections/transformation';
+} from '../sections/index.js';
+import { ANIME_CAT_GIRL_TRANSFORMATION } from '../sections/transformation.js';
 
 export class SocialMediaPromptBuilder extends BasePromptBuilder {
   private isPreservation = true;

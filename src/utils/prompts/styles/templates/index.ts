@@ -3,11 +3,11 @@
  * Centralized exports for all meme template files
  */
 
-export * from './comparison';
-export * from './singleCharacter';
-export * from './multiPanel';
-export * from './interactive';
-export * from './situational';
-export * from './special';
-export * from './factory';
+export * from './comparison.js';
+export * from './singleCharacter.js';
+export * from './multiPanel.js';
+export * from './interactive.js';
+export * from './situational.js';
+export * from './special.js';
+export * from './factory.js';
 

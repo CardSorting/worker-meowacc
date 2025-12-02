@@ -4,16 +4,16 @@
  * Refactored with factory pattern and separation of concerns
  */
 
-import { BasePromptBuilder } from './BasePromptBuilder';
-import { InfographicVariant, InfographicIntensity } from '../../../types/prompts';
-import { StyleFactory } from '../styles/factory';
+import { BasePromptBuilder } from './BasePromptBuilder.js';
+import { InfographicVariant, InfographicIntensity } from '../../../types/prompts.js';
+import { StyleFactory } from '../styles/factory.js';
 import {
   createInfographicHeader,
   createCharacterQualitySection,
   createLayoutSection,
   createContentSection,
   createOutputSection,
-} from '../infographic';
+} from '../infographic/index.js';
 
 export class InfographicPromptBuilder extends BasePromptBuilder {
   private variant: InfographicVariant;

@@ -4,9 +4,9 @@
  * Enhanced with multiple meme variant support
  */
 
-import { ANIME_CAT_GIRL_TRANSFORMATION } from '../sections/transformation';
-import type { MemeStyleConfig } from '../types';
-import { SparkleIntensity, MemeVariant } from '../types';
+import { ANIME_CAT_GIRL_TRANSFORMATION } from '../sections/transformation.js';
+import type { MemeStyleConfig } from '../types.js';
+import { SparkleIntensity, MemeVariant } from '../types.js';
 
 export const MEME_TRANSFORMATION = ANIME_CAT_GIRL_TRANSFORMATION;
 

@@ -3,10 +3,10 @@
  * Standard kawaii aesthetic style
  */
 
-import { Y2K_KAWAII_AESTHETIC } from '../sections/aesthetic';
-import { ANIME_CAT_GIRL_TRANSFORMATION, CHIBI_ANIME_CAT_GIRL_TRANSFORMATION } from '../sections/transformation';
-import type { StandardStyleConfig } from '../types';
-import { SparkleIntensity } from '../types';
+import { Y2K_KAWAII_AESTHETIC } from '../sections/aesthetic.js';
+import { ANIME_CAT_GIRL_TRANSFORMATION, CHIBI_ANIME_CAT_GIRL_TRANSFORMATION } from '../sections/transformation.js';
+import type { StandardStyleConfig } from '../types.js';
+import { SparkleIntensity } from '../types.js';
 
 export const KAWAII_AESTHETIC = Y2K_KAWAII_AESTHETIC;
 export const KAWAII_TRANSFORMATION = ANIME_CAT_GIRL_TRANSFORMATION;

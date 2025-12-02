@@ -3,9 +3,9 @@
  * Builds prompts for regular image transformations
  */
 
-import { BasePromptBuilder } from './BasePromptBuilder';
-import { ANIME_CAT_GIRL_TRANSFORMATION } from '../sections/transformation';
-import { HASHTAG_ADDITION } from '../sections/preservation';
+import { BasePromptBuilder } from './BasePromptBuilder.js';
+import { ANIME_CAT_GIRL_TRANSFORMATION } from '../sections/transformation.js';
+import { HASHTAG_ADDITION } from '../sections/preservation.js';
 
 export class RegularImagePromptBuilder extends BasePromptBuilder {
   build(): string {

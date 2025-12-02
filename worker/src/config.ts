@@ -126,7 +126,7 @@ export function loadConfig(): WorkerConfig {
       },
       maxRetries: parseInt(process.env.RABBITMQ_MAX_RETRIES || '3', 10),
       retryDelay: parseInt(process.env.RABBITMQ_RETRY_DELAY || '1000', 10),
-      retryBackoff: parseFloat(process.env.RABBITMQ_RETRY_BACKOFF || '2', 10),
+      retryBackoff: parseFloat(process.env.RABBITMQ_RETRY_BACKOFF || '2'),
     },
     
     redis: {

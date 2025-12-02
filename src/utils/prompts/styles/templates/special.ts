@@ -3,7 +3,7 @@
  * Generic, classic, and random meme formats
  */
 
-import type { MemeVariant } from '../../types';
+import type { MemeVariant } from '../../types.js';
 
 export const SPECIAL_TEMPLATES: Readonly<Partial<Record<MemeVariant, string>>> = {
   classic: `CLASSIC MEME FORMAT:

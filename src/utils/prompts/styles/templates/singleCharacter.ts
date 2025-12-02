@@ -18,8 +18,8 @@
  * - Type-safe template building
  */
 
-import type { MemeVariant } from '../../types';
-import { SINGLE_CHARACTER_TEMPLATES as FACTORY_TEMPLATES } from './singleCharacter/index';
+import type { MemeVariant } from '../../types.js';
+import { SINGLE_CHARACTER_TEMPLATES as FACTORY_TEMPLATES } from './singleCharacter/index.js';
 
 /**
  * Single Character Templates

@@ -6,7 +6,7 @@
  * backward compatibility with existing exports.
  */
 
-import { PromptFactory, EnhancementNoteFactory } from './prompts/factory';
+import { PromptFactory, EnhancementNoteFactory } from './prompts/factory.js';
 
 // Social Media Prompts
 export const SOCIAL_MEDIA_PRESERVATION_PROMPT = PromptFactory.createSocialMediaPrompt(true);

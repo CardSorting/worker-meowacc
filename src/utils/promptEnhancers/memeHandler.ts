@@ -3,9 +3,9 @@
  * Handles prompt generation for meme mode
  */
 
-import { PromptFactory } from '../prompts/factory';
-import { MemeVariant } from '../prompts/types';
-import { validatePromptMode } from './promptValidation';
+import { PromptFactory } from '../prompts/factory.js';
+import { MemeVariant } from '../prompts/types.js';
+import { validatePromptMode } from './promptValidation.js';
 
 export interface MemeHandlerOptions {
   customPrompt?: string;

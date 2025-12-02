@@ -3,7 +3,7 @@
  * Enhances prompts based on context and image type
  */
 
-import { detectSocialMediaFromPrompt, detectSocialMediaFromLog } from './socialMediaDetector';
+import { detectSocialMediaFromPrompt, detectSocialMediaFromLog } from './socialMediaDetector.js';
 import {
   SOCIAL_MEDIA_PRESERVATION_PROMPT,
   REGULAR_IMAGE_ENHANCEMENT_PROMPT,
@@ -18,18 +18,18 @@ import {
   MANGA_PANEL_NEKOMIMI_PROMPT,
   MANGA_PANEL_Y2K_SPARKLE_PROMPT,
   MEME_MODE_PROMPT,
-} from './promptTemplates';
-import { ModeType, InfographicVariant, InfographicIntensity } from '../types/prompts';
-import { analyzeLayout, getLayoutRecommendations, LayoutAnalysis } from './layoutAnalyzer';
-import { MangaPanelConfig } from '../types/prompts';
-import { PromptFactory } from './prompts/factory';
-import { MemeVariant } from './prompts/types';
+} from './promptTemplates.js';
+import { ModeType, InfographicVariant, InfographicIntensity } from '../types/prompts.js';
+import { analyzeLayout, getLayoutRecommendations, LayoutAnalysis } from './layoutAnalyzer.js';
+import { MangaPanelConfig } from '../types/prompts.js';
+import { PromptFactory } from './prompts/factory.js';
+import { MemeVariant } from './prompts/types.js';
 import {
   generateInfographicPrompt,
   generateMangaPanelPrompt,
   generateMemePrompt,
   generateStandardPrompt,
-} from './promptEnhancers';
+} from './promptEnhancers/index.js';
 
 export interface PromptEnhancementOptions {
   customPrompt?: string;
@@ -324,7 +324,7 @@ export const getAdaptiveInfographicPrompt = (
 };
 
 // Re-export validation utilities for backward compatibility
-export { validatePromptMode, getModeKeywords } from './promptEnhancers/promptValidation';
+export { validatePromptMode, getModeKeywords } from './promptEnhancers/promptValidation.js';
 
 /**
  * Main function to enhance prompts based on context

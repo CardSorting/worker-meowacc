@@ -3,8 +3,8 @@
  * Modern era single character memes (wojak, dat boi, harambe, etc.)
  */
 
-import type { MemeVariant } from '../../../types';
-import { BaseTemplateBuilder, type TemplateMetadata } from './base';
+import type { MemeVariant } from '../../../types.js';
+import { BaseTemplateBuilder, type TemplateMetadata } from './base.js';
 
 /**
  * Modern memes templates builder

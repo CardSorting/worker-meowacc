@@ -3,13 +3,13 @@
  * Centralized factory for managing all meme templates by style
  */
 
-import type { MemeVariant } from '../../types';
-import { COMPARISON_TEMPLATES } from './comparison';
-import { SINGLE_CHARACTER_TEMPLATES } from './singleCharacter';
-import { MULTI_PANEL_TEMPLATES } from './multiPanel';
-import { INTERACTIVE_TEMPLATES } from './interactive';
-import { SITUATIONAL_TEMPLATES } from './situational';
-import { SPECIAL_TEMPLATES } from './special';
+import type { MemeVariant } from '../../types.js';
+import { COMPARISON_TEMPLATES } from './comparison.js';
+import { SINGLE_CHARACTER_TEMPLATES } from './singleCharacter.js';
+import { MULTI_PANEL_TEMPLATES } from './multiPanel.js';
+import { INTERACTIVE_TEMPLATES } from './interactive.js';
+import { SITUATIONAL_TEMPLATES } from './situational.js';
+import { SPECIAL_TEMPLATES } from './special.js';
 
 /**
  * Template registry organized by style

@@ -4,11 +4,11 @@
  * Modernized exports with type safety
  */
 
-export * from './kawaii';
-export * from './nekomimi';
-export * from './y2kSparkle';
-export * from './meme';
-export * from './factory';
+export * from './kawaii.js';
+export * from './nekomimi.js';
+export * from './y2kSparkle.js';
+export * from './meme.js';
+export * from './factory.js';
 
 // Re-export types for convenience
-export type { StyleConfig, StandardStyleConfig, MemeStyleConfig } from '../types';
+export type { StyleConfig, StandardStyleConfig, MemeStyleConfig } from '../types.js';

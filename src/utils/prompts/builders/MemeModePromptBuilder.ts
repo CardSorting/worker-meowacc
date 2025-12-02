@@ -5,11 +5,11 @@
  * Enhanced with content-aware variant selection for automation
  */
 
-import { BasePromptBuilder } from './BasePromptBuilder';
-import { StyleFactory } from '../styles/factory';
-import { MEME_ARTSTYLE } from '../styles/meme';
-import { getMemeTemplate } from '../styles/memeTemplates';
-import { MemeVariant } from '../types';
+import { BasePromptBuilder } from './BasePromptBuilder.js';
+import { StyleFactory } from '../styles/factory.js';
+import { MEME_ARTSTYLE } from '../styles/meme.js';
+import { getMemeTemplate } from '../styles/memeTemplates.js';
+import { MemeVariant } from '../types.js';
 import {
   MemeVariantResolver,
   getMemeVariantDisplayName,
@@ -19,7 +19,7 @@ import {
   createMemeTextSection,
   createMemeOutputSection,
   createMemeTemplateSection,
-} from '../meme';
+} from '../meme/index.js';
 
 /**
  * Meme Mode Prompt Builder

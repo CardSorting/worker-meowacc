@@ -3,8 +3,8 @@
  * Character-based single character memes (pop culture, celebrities, etc.)
  */
 
-import type { MemeVariant } from '../../../types';
-import { BaseTemplateBuilder, type TemplateMetadata } from './base';
+import type { MemeVariant } from '../../../types.js';
+import { BaseTemplateBuilder, type TemplateMetadata } from './base.js';
 
 /**
  * Character memes templates builder

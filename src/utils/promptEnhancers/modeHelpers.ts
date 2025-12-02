@@ -3,7 +3,7 @@
  * Shared utilities for mode-specific prompt generation
  */
 
-import { InfographicVariant } from '../../types/prompts';
+import { InfographicVariant } from '../../types/prompts.js';
 
 /**
  * Creates a mode header with critical instructions

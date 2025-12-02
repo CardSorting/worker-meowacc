@@ -3,7 +3,7 @@
  * Text placement and content guidance for different meme variants
  */
 
-import { MemeVariant } from '../types';
+import { MemeVariant } from '../types.js';
 
 /**
  * Text guidance for each meme variant

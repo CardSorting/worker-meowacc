@@ -3,8 +3,8 @@
  * Reusable prompt sections for building complete prompts
  */
 
-export * from './transformation';
-export * from './preservation';
-export * from './aesthetic';
-export * from './quality';
+export * from './transformation.js';
+export * from './preservation.js';
+export * from './aesthetic.js';
+export * from './quality.js';
 
