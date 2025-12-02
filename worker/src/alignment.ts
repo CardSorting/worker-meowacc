@@ -34,6 +34,7 @@ export function extractMessageMetadata(
  * Ensure job exists in Redis with proper metadata
  * Aligned with backend jobStatus.processWithLock behavior
  * This handles cases where RabbitMQ message exists but Redis entry was lost
+ * Enhanced with retry logic and better error handling
  */
 export async function ensureJobExists(
   jobId: string,
@@ -52,19 +53,59 @@ export async function ensureJobExists(
       messageId: metadata.messageId,
     });
     
-    // Create job with metadata
-    job = await jobStatus.create(
-      jobId,
-      message.type,
-      metadata.correlationId,
-      metadata.messageId,
-      metadata.deliveryTag
-    );
+    // Create job with metadata - with retry logic for transient failures
+    let createAttempt = 0;
+    const maxCreateAttempts = 3;
+    while (createAttempt < maxCreateAttempts) {
+      try {
+        job = await jobStatus.create(
+          jobId,
+          message.type,
+          metadata.correlationId,
+          metadata.messageId,
+          metadata.deliveryTag
+        );
+        
+        // Verify job was created
+        const verifyJob = await jobStatus.get(jobId);
+        if (!verifyJob) {
+          throw new Error('Job creation verification failed');
+        }
+        job = verifyJob;
+        break;
+      } catch (error: any) {
+        createAttempt++;
+        if (createAttempt >= maxCreateAttempts) {
+          log.error('Failed to create job after retries', {
+            jobId,
+            correlationId: metadata.correlationId,
+            messageId: metadata.messageId,
+            attempts: createAttempt,
+            error: error.message,
+          });
+          throw error;
+        }
+        // Exponential backoff with jitter
+        const delay = Math.min(100 * Math.pow(2, createAttempt - 1) + Math.random() * 50, 500);
+        log.warning('Retrying job creation', {
+          jobId,
+          attempt: createAttempt,
+          delay: `${delay}ms`,
+        });
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
     
     // Track message state if messageId exists (aligned with backend)
     if (metadata.messageId) {
-      await trackMessageState(metadata.messageId, jobId).catch(() => {
-        // Ignore tracking errors
+      await trackMessageState(metadata.messageId, jobId).catch((error: any) => {
+        log.warning('Failed to track message state', {
+          jobId,
+          messageId: metadata.messageId,
+          error: error.message,
+          note: 'Job created but message tracking failed',
+        });
+        // Don't throw - job creation succeeded
       });
     }
   } else {
@@ -81,8 +122,38 @@ export async function ensureJobExists(
     }
     
     if (Object.keys(updates).length > 0) {
-      await jobStatus.update(jobId, updates);
-      job = await jobStatus.get(jobId) || job;
+      // Retry metadata update for transient failures
+      let updateAttempt = 0;
+      const maxUpdateAttempts = 3;
+      while (updateAttempt < maxUpdateAttempts) {
+        try {
+          const updateSuccess = await jobStatus.update(jobId, updates);
+          if (updateSuccess) {
+            job = await jobStatus.get(jobId) || job;
+            break;
+          } else {
+            // Version conflict - get fresh job and retry
+            job = await jobStatus.get(jobId) || job;
+            updateAttempt++;
+            if (updateAttempt < maxUpdateAttempts) {
+              await new Promise(resolve => setTimeout(resolve, 50 * updateAttempt));
+            }
+          }
+        } catch (error: any) {
+          updateAttempt++;
+          if (updateAttempt >= maxUpdateAttempts) {
+            log.warning('Failed to update job metadata after retries', {
+              jobId,
+              attempts: updateAttempt,
+              error: error.message,
+              note: 'Job exists but metadata update failed',
+            });
+            // Don't throw - job exists, just metadata update failed
+            break;
+          }
+          await new Promise(resolve => setTimeout(resolve, 50 * updateAttempt));
+        }
+      }
     }
   }
   
@@ -93,6 +164,7 @@ export async function ensureJobExists(
  * Verify Redis update completed before acknowledging message
  * Aligned with RabbitMQ service processMessage pattern
  * This ensures Redis and RabbitMQ are in sync
+ * Enhanced with better error handling and retry logic
  */
 export async function verifyRedisUpdate(
   jobId: string,
@@ -100,19 +172,53 @@ export async function verifyRedisUpdate(
   maxWaitMs: number = 500
 ): Promise<boolean> {
   const startTime = Date.now();
+  let lastError: Error | null = null;
+  let attemptCount = 0;
+  const maxAttempts = Math.ceil(maxWaitMs / 50); // One attempt every 50ms
   
-  while (Date.now() - startTime < maxWaitMs) {
+  while (Date.now() - startTime < maxWaitMs && attemptCount < maxAttempts) {
     try {
       const job = await jobStatus.get(jobId);
       if (job && job.status === expectedStatus) {
+        if (attemptCount > 0) {
+          log.info('Redis update verified after retries', {
+            jobId,
+            expectedStatus,
+            attempts: attemptCount,
+            elapsed: `${Date.now() - startTime}ms`,
+          });
+        }
         return true;
       }
       
-      // Wait a bit before retrying
-      await new Promise(resolve => setTimeout(resolve, 50));
-    } catch (error) {
-      // Ignore errors, will retry
+      attemptCount++;
+      // Exponential backoff with jitter for retries
+      const delay = Math.min(50 * Math.pow(1.2, attemptCount - 1) + Math.random() * 10, 100);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    } catch (error: any) {
+      lastError = error;
+      attemptCount++;
+      // On error, wait a bit longer before retrying
+      await new Promise(resolve => setTimeout(resolve, 100));
     }
+  }
+  
+  if (lastError) {
+    log.warning('Redis update verification failed', {
+      jobId,
+      expectedStatus,
+      attempts: attemptCount,
+      elapsed: `${Date.now() - startTime}ms`,
+      error: lastError.message,
+    });
+  } else {
+    log.warning('Redis update verification timeout', {
+      jobId,
+      expectedStatus,
+      attempts: attemptCount,
+      elapsed: `${Date.now() - startTime}ms`,
+      maxWaitMs,
+    });
   }
   
   return false;

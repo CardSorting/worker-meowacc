@@ -62,6 +62,10 @@ class MetricsCollector {
   private readonly maxProcessingTimes = 1000; // Keep last 1000 for percentile calculation
   private readonly maxRecentErrors = 100;
   private startTime: number = Date.now();
+  private jobStartTimes: Map<string, number> = new Map(); // Track job start times
+  private monitoring: { enableDetailedMetrics: boolean } = {
+    enableDetailedMetrics: process.env.ENABLE_DETAILED_METRICS === 'true',
+  };
 
   constructor() {
     this.metrics = {
@@ -112,16 +116,21 @@ class MetricsCollector {
   /**
    * Record job start
    */
-  recordJobStart(type: 'analyze' | 'generate'): void {
+  recordJobStart(type: 'analyze' | 'generate', jobId?: string): void {
     this.metrics.jobs.total++;
     this.metrics.jobs.processing++;
     this.metrics.jobs.byType[type]++;
+    
+    // Track job start time for processing time calculation
+    if (jobId && this.monitoring.enableDetailedMetrics) {
+      this.jobStartTimes.set(jobId, Date.now());
+    }
   }
 
   /**
    * Record job completion
    */
-  recordJobComplete(type: 'analyze' | 'generate', processingTime: number, success: boolean): void {
+  recordJobComplete(type: 'analyze' | 'generate', processingTime: number, success: boolean, jobId?: string): void {
     this.metrics.jobs.processing--;
     
     if (success) {
@@ -132,6 +141,11 @@ class MetricsCollector {
     
     // Record processing time
     this.recordProcessingTime(processingTime);
+    
+    // Clean up job start time tracking
+    if (jobId) {
+      this.jobStartTimes.delete(jobId);
+    }
   }
 
   /**

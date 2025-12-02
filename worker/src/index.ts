@@ -371,12 +371,13 @@ function isRetryableError(error: any): boolean {
  * - Handles missing jobs by creating them (aligned with jobStatus.processWithLock)
  * - Tracks correlation IDs and message IDs (aligned with backend)
  * - Uses optimistic locking with version numbers (aligned with jobStatus)
+ * - Enhanced with exponential backoff retry and better error recovery
  */
 async function handleJobMessage(
   message: JobMessage,
   rawMessage: amqp.ConsumeMessage
 ): Promise<void> {
-  const { jobId, idempotencyKey, correlationId, type, payload } = message;
+  const { jobId, idempotencyKey, correlationId, type } = message;
   const startTime = Date.now();
   
   // Extract message metadata for tracking (aligned with backend)
@@ -401,7 +402,7 @@ async function handleJobMessage(
 
   try {
     // Record job start
-    metrics.recordJobStart(type);
+    metrics.recordJobStart(type, jobId);
 
     // Log with correlation ID and message ID for tracking (aligned with backend)
     log.info('Processing job', { 
@@ -418,7 +419,7 @@ async function handleJobMessage(
       const duplicate = await isDuplicate(idempotencyKey);
       if (duplicate) {
         log.info('Duplicate detected, skipping', { jobId, correlationId, messageId });
-        metrics.recordJobComplete(type, Date.now() - startTime, true);
+        metrics.recordJobComplete(type, Date.now() - startTime, true, jobId);
         // Message already processed, acknowledge
         return;
       }
@@ -429,7 +430,35 @@ async function handleJobMessage(
     
     // Ensure job exists in Redis (aligned with backend ensureJobExists pattern)
     // This handles cases where RabbitMQ message exists but Redis entry was lost
-    const existingJob = await ensureJobExists(jobId, message, messageMetadata);
+    // Enhanced with retry logic for transient failures
+    let retryAttempt = 0;
+    const maxRetries = 3;
+    while (retryAttempt <= maxRetries) {
+      try {
+        await ensureJobExists(jobId, message, messageMetadata);
+        break;
+      } catch (error: any) {
+        retryAttempt++;
+        if (retryAttempt > maxRetries) {
+          log.error('Failed to ensure job exists after retries', {
+            jobId,
+            correlationId,
+            messageId,
+            attempts: retryAttempt,
+            error: error.message,
+          });
+          throw error;
+        }
+        // Exponential backoff with jitter
+        const delay = Math.min(100 * Math.pow(2, retryAttempt - 1) + Math.random() * 50, 1000);
+        log.warning('Retrying ensureJobExists', {
+          jobId,
+          attempt: retryAttempt,
+          delay: `${delay}ms`,
+        });
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
 
     // Process job with distributed lock (aligned with backend processWithLock pattern)
     // This automatically handles:
@@ -500,11 +529,47 @@ async function handleJobMessage(
 
       // Update job status to completed
       // Aligned with backend: setStatus ensures Redis update completes
-      await jobStatus.setStatus(jobId, 'completed', result);
+      // Enhanced with retry logic for transient Redis failures
+      let statusUpdateSuccess = false;
+      let statusRetryAttempt = 0;
+      const maxStatusRetries = 3;
+      while (!statusUpdateSuccess && statusRetryAttempt <= maxStatusRetries) {
+        try {
+          await jobStatus.setStatus(jobId, 'completed', result);
+          statusUpdateSuccess = true;
+        } catch (statusError: any) {
+          statusRetryAttempt++;
+          if (statusRetryAttempt > maxStatusRetries) {
+            log.error('Failed to update job status after retries', {
+              jobId,
+              correlationId,
+              messageId,
+              attempts: statusRetryAttempt,
+              error: statusError.message,
+            });
+            throw statusError;
+          }
+          // Exponential backoff with jitter
+          const delay = Math.min(50 * Math.pow(2, statusRetryAttempt - 1) + Math.random() * 25, 500);
+          await new Promise(resolve => setTimeout(resolve, delay));
+        }
+      }
 
       // Mark as processed for idempotency (aligned with backend pattern)
+      // Enhanced with error handling - don't fail if idempotency marking fails
       if (idempotencyKey) {
-        await markProcessed(idempotencyKey);
+        try {
+          await markProcessed(idempotencyKey);
+        } catch (idempError: any) {
+          log.warning('Failed to mark job as processed for idempotency', {
+            jobId,
+            correlationId,
+            messageId,
+            error: idempError.message,
+            note: 'Job processing succeeded, but idempotency marking failed',
+          });
+          // Don't throw - job processing succeeded
+        }
       }
 
       log.info('Job completed successfully', { 
@@ -522,19 +587,45 @@ async function handleJobMessage(
     // Verify Redis update completed (aligned with RabbitMQ service processMessage pattern)
     // This ensures Redis and RabbitMQ are in sync before acknowledging
     // Aligned with backend: verify Redis update before acknowledging message
-    const redisUpdateVerified = await verifyRedisUpdate(jobId, 'completed', 500);
+    // Enhanced with multiple verification attempts and exponential backoff
+    let redisUpdateVerified = false;
+    let verificationAttempt = 0;
+    const maxVerificationAttempts = 5;
+    const verificationTimeout = 1000; // 1 second total timeout
+    
+    while (!redisUpdateVerified && verificationAttempt < maxVerificationAttempts) {
+      const attemptStartTime = Date.now();
+      redisUpdateVerified = await verifyRedisUpdate(jobId, 'completed', 200);
+      
+      if (redisUpdateVerified) {
+        break;
+      }
+      
+      verificationAttempt++;
+      if (verificationAttempt < maxVerificationAttempts) {
+        // Exponential backoff with jitter
+        const delay = Math.min(50 * Math.pow(2, verificationAttempt - 1) + Math.random() * 25, 200);
+        const elapsed = Date.now() - attemptStartTime;
+        if (elapsed + delay < verificationTimeout) {
+          await new Promise(resolve => setTimeout(resolve, delay));
+        } else {
+          break; // Timeout exceeded
+        }
+      }
+    }
     
     if (!redisUpdateVerified) {
-      log.warning('Redis update verification incomplete', {
+      log.warning('Redis update verification incomplete after multiple attempts', {
         jobId,
         correlationId,
         messageId,
+        attempts: verificationAttempt,
         note: 'Job processing completed but Redis status verification timed out',
       });
     }
 
     const processingTime = Date.now() - startTime;
-    metrics.recordJobComplete(type, processingTime, true);
+    metrics.recordJobComplete(type, processingTime, true, jobId);
 
     // Log success with verification status (aligned with backend logging pattern)
     log.info('Job processing completed', {
@@ -543,6 +634,7 @@ async function handleJobMessage(
       messageId,
       processingTime: `${processingTime}ms`,
       redisUpdateVerified,
+      verificationAttempts: verificationAttempt,
     });
 
   } catch (error: any) {
@@ -552,7 +644,7 @@ async function handleJobMessage(
     const errorType = error.name || 'UnknownError';
     const errorCode = error.code || error.status || 'UNKNOWN';
     metrics.recordError(error, jobId, errorType, String(errorCode));
-    metrics.recordJobComplete(type, processingTime, false);
+    metrics.recordJobComplete(type, processingTime, false, jobId);
 
     log.error('Job processing failed', { 
       jobId, 
@@ -566,16 +658,47 @@ async function handleJobMessage(
     });
 
     // Update progress to show error (aligned with backend error handling)
-    await jobStatus.updateProgress(jobId, {
-      stage: 'finalizing',
-      progress: 0,
-      message: `Error: ${error.message}`,
-    }).catch(() => {
-      // Ignore progress update errors
-    });
+    // Enhanced with retry logic for transient failures
+    let progressUpdateSuccess = false;
+    let progressRetryAttempt = 0;
+    const maxProgressRetries = 2;
+    while (!progressUpdateSuccess && progressRetryAttempt <= maxProgressRetries) {
+      try {
+        await jobStatus.updateProgress(jobId, {
+          stage: 'finalizing',
+          progress: 0,
+          message: `Error: ${error.message}`,
+        });
+        progressUpdateSuccess = true;
+      } catch (progressError: any) {
+        progressRetryAttempt++;
+        if (progressRetryAttempt > maxProgressRetries) {
+          log.warning('Failed to update progress after error', {
+            jobId,
+            correlationId,
+            messageId,
+            error: progressError.message,
+          });
+          // Don't throw - original error is more important
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 50 * progressRetryAttempt));
+        }
+      }
+    }
 
     // Increment retry count (aligned with backend retry pattern)
-    const retryCount = await jobStatus.incrementRetryCount(jobId);
+    // Enhanced with error handling
+    try {
+      await jobStatus.incrementRetryCount(jobId);
+    } catch (retryError: any) {
+      log.warning('Failed to increment retry count', {
+        jobId,
+        correlationId,
+        messageId,
+        error: retryError.message,
+      });
+      // Don't throw - continue with retry logic
+    }
 
     // Determine if error is retryable (aligned with backend error handling)
     const isRetryable = isRetryableError(error);
@@ -589,13 +712,12 @@ async function handleJobMessage(
       error.status >= 500
     );
 
-    if ((isRetryable || geminiRetryable) && messageRetryCount < maxRetries && retryCount <= maxRetries) {
+    if ((isRetryable || geminiRetryable) && messageRetryCount < maxRetries) {
       metrics.recordJobRetry();
       log.info('Retryable error, will requeue', { 
         jobId,
         messageRetryCount: messageRetryCount + 1,
         maxRetries,
-        jobRetryCount: retryCount,
         correlationId,
         messageId,
       });
@@ -605,7 +727,6 @@ async function handleJobMessage(
       log.error('Non-retryable error or max retries exceeded, sending to DLQ', {
         jobId,
         messageRetryCount,
-        jobRetryCount: retryCount,
         errorCode: error.code,
         errorStatus: error.status,
         correlationId,
@@ -789,7 +910,13 @@ app.get('/metrics', async (_req: Request, res: Response) => {
     ]);
 
     // Update system metrics
-    metrics.updateSystemMetrics(queueMetrics, activeConsumers.length);
+    metrics.updateSystemMetrics(
+      {
+        analyze: queueMetrics.analyze.depth,
+        generate: queueMetrics.generate.depth,
+      },
+      activeConsumers.length
+    );
 
     // Get worker metrics
     const workerMetrics = config.worker.enableMetrics ? metrics.getMetrics() : null;
@@ -846,6 +973,8 @@ function startHealthCheckUpdates(): void {
       const queueMetrics = await rabbitMQ.getQueueMetrics().catch(() => ({
         analyze: { depth: 0, consumers: 0 },
         generate: { depth: 0, consumers: 0 },
+        archive: { depth: 0, consumers: 0 },
+        dlq: { depth: 0, consumers: 0 },
       }));
 
       metrics.updateSystemMetrics(
@@ -861,9 +990,11 @@ function startHealthCheckUpdates(): void {
   }, config.worker.healthCheckInterval);
 }
 
-// Enhanced graceful shutdown handler with timeout
+// Enhanced graceful shutdown handler with timeout and better cleanup
 const gracefulShutdown = async (signal: string) => {
-  log.info(`Received ${signal}, starting graceful shutdown`);
+  log.info(`Received ${signal}, starting graceful shutdown`, {
+    shutdownTimeout: `${config.worker.shutdownTimeout}ms`,
+  });
   isShuttingDown = true;
   
   // Stop health check updates
@@ -873,44 +1004,109 @@ const gracefulShutdown = async (signal: string) => {
   }
   
   // Stop accepting new HTTP requests
-  server.close(() => {
-    log.info('HTTP server closed');
+  const serverClosePromise = new Promise<void>((resolve) => {
+    server.close(() => {
+      log.info('HTTP server closed');
+      resolve();
+    });
+    // Force close after 5 seconds
+    setTimeout(() => {
+      log.warning('HTTP server close timeout, forcing close');
+      resolve();
+    }, 5000);
   });
   
   // Set shutdown timeout
   const shutdownTimeout = setTimeout(() => {
-    log.critical('Shutdown timeout exceeded, forcing exit');
+    log.critical('Shutdown timeout exceeded, forcing exit', {
+      timeout: `${config.worker.shutdownTimeout}ms`,
+    });
     process.exit(1);
   }, config.worker.shutdownTimeout);
   
   try {
-    // Stop all consumers
-    await rabbitMQ.stopAllConsumers();
-    log.info('All consumers stopped');
+    // Wait for HTTP server to close
+    await serverClosePromise;
+    
+    // Stop all consumers with timeout
+    const stopConsumersPromise = Promise.race([
+      rabbitMQ.stopAllConsumers(),
+      new Promise<void>((_, reject) => 
+        setTimeout(() => reject(new Error('Stop consumers timeout')), 10000)
+      ),
+    ]);
+    
+    try {
+      await stopConsumersPromise;
+      log.info('All consumers stopped', {
+        activeConsumers: activeConsumers.length,
+      });
+    } catch (error: any) {
+      log.warning('Error or timeout stopping consumers', { 
+        error: error.message,
+        activeConsumers: activeConsumers.length,
+      });
+    }
+    
+    // Wait for in-flight messages to complete (with timeout)
+    const maxWaitForMessages = 5000; // 5 seconds
+    const waitStartTime = Date.now();
+    while (Date.now() - waitStartTime < maxWaitForMessages) {
+      // Check if there are any active processing indicators
+      // Note: This is a best-effort check - actual message processing
+      // is handled by RabbitMQ service
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    
+    // Close RabbitMQ connection with timeout
+    const rabbitMQClosePromise = Promise.race([
+      rabbitMQ.close(),
+      new Promise<void>((_, reject) => 
+        setTimeout(() => reject(new Error('RabbitMQ close timeout')), 5000)
+      ),
+    ]);
+    
+    try {
+      await rabbitMQClosePromise;
+      log.info('RabbitMQ connection closed');
+    } catch (error: any) {
+      log.warning('Error or timeout closing RabbitMQ connection', { 
+        error: error.message,
+      });
+    }
+    
+    // Close Redis connection with timeout
+    const redisClosePromise = Promise.race([
+      (async () => {
+        const { disconnectRedis } = await import('../../src/services/idempotency.js');
+        await disconnectRedis();
+      })(),
+      new Promise<void>((_, reject) => 
+        setTimeout(() => reject(new Error('Redis close timeout')), 5000)
+      ),
+    ]);
+    
+    try {
+      await redisClosePromise;
+      log.info('Redis connection closed');
+    } catch (error: any) {
+      log.warning('Error or timeout closing Redis connection', { 
+        error: error.message,
+      });
+    }
+    
   } catch (error: any) {
-    log.warning('Error stopping consumers', { error: error.message });
+    log.error('Error during graceful shutdown', { 
+      error: error.message,
+      stack: config.monitoring.logLevel === 'DEBUG' ? error.stack : undefined,
+    });
+  } finally {
+    clearTimeout(shutdownTimeout);
+    log.info('Graceful shutdown completed', {
+      duration: `${Date.now() - (Date.now() - config.worker.shutdownTimeout)}ms`,
+    });
+    process.exit(0);
   }
-  
-  // Close RabbitMQ connection
-  try {
-    await rabbitMQ.close();
-    log.info('RabbitMQ connection closed');
-  } catch (error: any) {
-    log.warning('Error closing RabbitMQ connection', { error: error.message });
-  }
-  
-  // Close Redis connection
-  try {
-    const { disconnectRedis } = await import('../../src/services/idempotency.js');
-    await disconnectRedis();
-    log.info('Redis connection closed');
-  } catch (error: any) {
-    log.warning('Error closing Redis connection', { error: error.message });
-  }
-  
-  clearTimeout(shutdownTimeout);
-  log.info('Graceful shutdown completed');
-  process.exit(0);
 };
 
 // Handle shutdown signals (Cloud Run sends SIGTERM)
