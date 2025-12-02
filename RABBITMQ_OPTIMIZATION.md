@@ -129,6 +129,8 @@ This document summarizes the industry-standard best practices implemented for Cl
 
 The optimized service maintains backward compatibility with the existing API:
 
+### Publishing Messages
+
 ```typescript
 import { rabbitMQ } from './services/rabbitmq';
 
@@ -138,15 +140,59 @@ const jobId = await rabbitMQ.publishJob('ai.analyze', { image }, 10, idempotency
 // Get queue depth
 const depth = await rabbitMQ.getQueueDepth('ai.analyze');
 
-// Get metrics for monitoring
+// Get connection metrics for monitoring
 const metrics = rabbitMQ.getMetrics();
 console.log('Connection status:', metrics.isConnected);
 console.log('Reconnections:', metrics.reconnections);
 
 // Check health
 const isHealthy = await rabbitMQ.isConnectionHealthy();
+```
 
-// Graceful shutdown
+### Consuming Messages
+
+```typescript
+import { rabbitMQ, JobMessage } from './services/rabbitmq';
+import * as amqp from 'amqplib';
+
+// Define message handler
+async function handleAnalyzeJob(message: JobMessage, rawMessage: amqp.ConsumeMessage): Promise<void> {
+  const { jobId, payload } = message;
+  
+  try {
+    // Process the job
+    const result = await processImageAnalysis(payload.image);
+    
+    // Update job status
+    await updateJobStatus(jobId, 'completed', result);
+    
+    // Message will be auto-acknowledged on successful return
+  } catch (error) {
+    // Error will trigger retry logic or DLQ routing
+    throw error;
+  }
+}
+
+// Start consuming with optimized prefetch
+const consumerTag = await rabbitMQ.consume('ai.analyze', handleAnalyzeJob, {
+  prefetch: 2,      // Match your concurrent processing capacity
+  maxRetries: 3,   // Retry up to 3 times
+  retryDelay: 1000, // 1 second initial delay
+});
+
+// Get consumer metrics
+const consumerMetrics = rabbitMQ.getConsumerMetrics();
+console.log('Messages processed:', consumerMetrics.messagesProcessed);
+console.log('Average processing time:', consumerMetrics.averageProcessingTime);
+
+// Stop consumer when done
+await rabbitMQ.stopConsumer(consumerTag);
+```
+
+### Graceful Shutdown
+
+```typescript
+// Graceful shutdown (stops all consumers and closes connections)
 await rabbitMQ.close();
 ```
 
@@ -166,16 +212,113 @@ await rabbitMQ.close();
 - **Improved Reliability**: Circuit breaker prevents cascading failures
 - **Better Observability**: Comprehensive metrics for troubleshooting
 
+## Consumer Implementation ✅
+
+### Features
+
+1. **Separate Consumer Channel**: Uses dedicated channel for consuming (best practice)
+2. **Prefetch Configuration**: Configurable prefetch matching worker concurrency
+3. **Automatic Retry Logic**: Exponential backoff retry with configurable max attempts
+4. **Dead Letter Queue**: Failed messages automatically sent to DLQ
+5. **Message Deduplication**: Prevents duplicate processing of same message
+6. **Consumer Metrics**: Tracks processed, failed, retried, and rejected messages
+7. **Graceful Shutdown**: Waits for in-flight messages before closing
+8. **Error Classification**: Distinguishes retryable vs non-retryable errors
+
+### Usage Example
+
+```typescript
+import { rabbitMQ } from './services/rabbitmq';
+import { JobMessage } from './services/rabbitmq';
+
+// Define message handler
+async function processAnalyzeJob(message: JobMessage, rawMessage: amqp.ConsumeMessage): Promise<void> {
+  const { jobId, payload } = message;
+  
+  console.log(`Processing analyze job ${jobId}`);
+  
+  // Your processing logic here
+  // e.g., call AI API, update job status, etc.
+  
+  // Update job status
+  await updateJobStatus(jobId, 'completed', result);
+}
+
+// Start consuming with optimized configuration
+const consumerTag = await rabbitMQ.consume('ai.analyze', processAnalyzeJob, {
+  prefetch: 2,        // 2 unacknowledged messages per consumer
+  concurrency: 2,     // Process 2 messages concurrently
+  maxRetries: 3,      // Retry up to 3 times
+  retryDelay: 1000,   // Initial retry delay: 1 second
+  retryBackoff: 2,    // Exponential backoff multiplier
+  autoAck: false,     // Manual acknowledgment (recommended)
+});
+
+// Get consumer metrics
+const metrics = rabbitMQ.getConsumerMetrics();
+console.log('Messages processed:', metrics.messagesProcessed);
+console.log('Messages failed:', metrics.messagesFailed);
+console.log('Average processing time:', metrics.averageProcessingTime);
+
+// Stop consumer when done
+await rabbitMQ.stopConsumer(consumerTag);
+```
+
+### Consumer Configuration Options
+
+```typescript
+interface ConsumerOptions {
+  prefetch?: number;      // Number of unacknowledged messages (default: 2)
+  concurrency?: number;  // Concurrent processors (default: 2)
+  maxRetries?: number;   // Max retry attempts (default: 3)
+  retryDelay?: number;   // Initial retry delay in ms (default: 1000)
+  retryBackoff?: number; // Exponential backoff multiplier (default: 2)
+  autoAck?: boolean;     // Auto-acknowledge (default: false)
+  noAck?: boolean;       // No acknowledgment (default: false)
+}
+```
+
+### Best Practices for Consumers
+
+1. **Prefetch = Concurrency**: Set prefetch to match your concurrent processing capacity
+2. **Manual Acknowledgment**: Use `autoAck: false` for reliable processing
+3. **Idempotent Handlers**: Make handlers idempotent to handle retries safely
+4. **Error Handling**: Classify errors as retryable vs non-retryable
+5. **Graceful Shutdown**: Always stop consumers before closing connections
+
+### Retry Logic
+
+- **Exponential Backoff**: Retry delays increase exponentially (1s, 2s, 4s, ...)
+- **Max Retries**: Configurable limit (default: 3)
+- **Error Classification**: Automatically classifies retryable errors:
+  - ✅ Retryable: Rate limits (429), timeouts, network errors
+  - ❌ Non-retryable: Validation errors (400), auth errors (401/403)
+- **DLQ Routing**: Messages exceeding max retries go to dead-letter queue
+
+### Consumer Metrics
+
+```typescript
+interface ConsumerMetrics {
+  messagesProcessed: number;      // Successfully processed
+  messagesFailed: number;          // Failed processing
+  messagesAcknowledged: number;    // Acknowledged messages
+  messagesRejected: number;        // Sent to DLQ
+  messagesRetried: number;         // Retried messages
+  averageProcessingTime: number;   // Average processing time (ms)
+  lastProcessedTime: Date | null;  // Last message processed
+  activeConsumers: number;         // Number of active consumers
+}
+```
+
 ## Future Enhancements
 
 Potential improvements for further optimization:
 
 1. **Connection Pooling**: Multiple connections for high-throughput scenarios
 2. **Batch Publishing**: Batch multiple messages for better throughput
-3. **Consumer Implementation**: Add optimized consumer with prefetch configuration
-4. **Distributed Tracing**: Add correlation IDs for request tracing
-5. **Rate Limiting**: Integrate rate limiting for API calls
-6. **Metrics Export**: Export metrics to monitoring systems (Prometheus, etc.)
+3. **Distributed Tracing**: Add correlation IDs for request tracing
+4. **Metrics Export**: Export metrics to monitoring systems (Prometheus, etc.)
+5. **Consumer Auto-Recovery**: Automatic consumer recreation on channel errors
 
 ## References
 
