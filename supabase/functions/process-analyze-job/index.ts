@@ -1,3 +1,4 @@
+// @ts-nocheck - Deno edge function, not Node.js TypeScript
 /**
  * Supabase Edge Function: Process Analyze Job
  * 

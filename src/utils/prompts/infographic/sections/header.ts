@@ -14,20 +14,18 @@ export function createInfographicHeader(
 ): string {
   const variantName = getVariantName(variant);
   const qualityNote = intensity === 2 
-    ? '\n\n⚠️ CRITICAL: All characters must be drawn with PROFESSIONAL ANATOMY - NO distortion, NO warped features, NO broken anatomy. Maintain proper proportions even in chaotic scenes!'
+    ? '\n⚠️ CRITICAL: Professional anatomy required - NO distortion, warped features, or broken anatomy!'
     : '';
   
   const levelNote = intensity === 1
-    ? '\n\n📚 LEVEL 1: Transform into a CHILDREN\'S SCHOOLROOM EDUCATIONAL POSTER - Pastel colors, chibi characters, kawaii vibes. Make corporate data easy to understand for average people with friendly, approachable visuals!\n\n🎓 CLASSROOM POSTER FORMAT REQUIRED: Must include Learning Objectives, Vocabulary Section, Main Content with Visual Aids, Examples, and Summary/Review sections - exactly like educational posters found in elementary school classrooms!'
+    ? '\n📚 LEVEL 1: Children\'s educational poster style - Pastel colors, chibi characters, kawaii vibes. Includes Learning Objectives, Vocabulary, Main Content, Examples, and Review sections.'
     : '';
   
-  return `Transform this image into a professional, world-class ${variantName} anime cat girl infographic with Y2K aesthetic optimized for maximum engagement and visual appeal.${levelNote}${qualityNote}
+  return `Transform this image into a professional ${variantName} anime cat girl infographic with Y2K aesthetic.${levelNote}${qualityNote}
 
-═══════════════════════════════════════════════════════════════
 INFOGRAPHIC TRANSFORMATION - ${variantName.toUpperCase()} VARIANT
-${intensity === 1 ? 'LEVEL 1: CHILDREN\'S EDUCATIONAL POSTER STYLE' : ''}
-${intensity === 2 ? 'LEVEL 2: EXTREME CHAOTIC CORPORATE × GYARU CAT GIRL' : ''}
-═══════════════════════════════════════════════════════════════`;
+${intensity === 1 ? 'LEVEL 1: CHILDREN\'S EDUCATIONAL POSTER' : ''}
+${intensity === 2 ? 'LEVEL 2: EXTREME CHAOTIC CORPORATE × GYARU CAT GIRL' : ''}`;
 }
 
 /**

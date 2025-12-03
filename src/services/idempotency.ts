@@ -10,18 +10,23 @@ import { SupabaseService } from './supabase.js';
 
 /**
  * Generate idempotency key from image and optional inputs
+ * Includes variant and intensity to ensure different styles get different keys
  */
 export function generateIdempotencyKey(
   image: string, 
   customPrompt?: string, 
   logContent?: string, 
-  mode?: string
+  mode?: string,
+  variant?: string,
+  intensity?: number
 ): string {
   const content = [
     image,
     customPrompt || '',
     logContent || '',
     mode || 'infographic', // Always infographic mode
+    variant || 'nekomimi', // Default variant
+    String(intensity ?? 1), // Default intensity
   ].join('|');
   return crypto.createHash('sha256').update(content).digest('hex');
 }

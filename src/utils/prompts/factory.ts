@@ -13,16 +13,18 @@ import { InfographicPromptBuilder } from './builders/InfographicPromptBuilder.js
 export class PromptFactory {
   /**
    * Creates a prompt for infographic mode
+   * Defaults: nekomimi variant, educational intensity (1)
    */
-  static createInfographicPrompt(variant: InfographicVariant = 'kawaii', intensity: InfographicIntensity = 1): string {
+  static createInfographicPrompt(variant: InfographicVariant = 'nekomimi', intensity: InfographicIntensity = 1): string {
     return new InfographicPromptBuilder(variant, intensity).build();
   }
 
   /**
    * Creates a prompt - always infographic mode
+   * Defaults: nekomimi variant, educational intensity (1)
    */
   static createPrompt(
-    variant: InfographicVariant = 'kawaii',
+    variant: InfographicVariant = 'nekomimi',
     intensity: InfographicIntensity = 1
   ): string {
     return this.createInfographicPrompt(variant, intensity);

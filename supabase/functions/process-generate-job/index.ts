@@ -1,3 +1,4 @@
+// @ts-nocheck - Deno edge function, not Node.js TypeScript
 /**
  * Supabase Edge Function: Process Generate Job
  * 
@@ -51,7 +52,46 @@ serve(async (req) => {
     }
 
     // Build prompt - always infographic mode
-    const prompt = payload.customPrompt || 'Create an infographic transformation of this image';
+    // Defaults: nekomimi variant, educational intensity (1)
+    const variant = (payload.variant || 'nekomimi') as 'kawaii' | 'nekomimi' | 'y2k-sparkle';
+    const intensity = payload.intensity ?? 1;
+    
+    // Build infographic prompt with proper defaults
+    const variantName = variant === 'nekomimi' ? 'Nekomimi' : variant === 'kawaii' ? 'Kawaii' : 'Y2K Sparkle';
+    const levelNote = intensity === 1
+      ? '\n\n📚 LEVEL 1: Transform into a CHILDREN\'S SCHOOLROOM EDUCATIONAL POSTER - Pastel colors, chibi characters, kawaii vibes. Make corporate data easy to understand for average people with friendly, approachable visuals!\n\n🎓 CLASSROOM POSTER FORMAT REQUIRED: Must include Learning Objectives, Vocabulary Section, Main Content with Visual Aids, Examples, and Summary/Review sections - exactly like educational posters found in elementary school classrooms!'
+      : '';
+    
+    const modeHeader = `═══════════════════════════════════════════════════════════════
+🎯 CRITICAL: YOU MUST CREATE AN INFOGRAPHIC TRANSFORMATION 🎯
+MODE: INFOGRAPHIC (NOT manga panel, NOT meme, NOT standard image)
+VARIANT: ${variantName.toUpperCase()}
+${intensity === 1 ? 'LEVEL 1: CHILDREN\'S EDUCATIONAL POSTER STYLE' : ''}
+${intensity === 2 ? 'LEVEL 2: EXTREME CHAOTIC CORPORATE × GYARU CAT GIRL' : ''}
+═══════════════════════════════════════════════════════════════
+
+⚠️ IMPORTANT: This is INFOGRAPHIC MODE. You MUST:
+• Create a professional infographic layout with structured information
+• Use infographic design elements (charts, graphs, sections, visual hierarchy)
+• Apply infographic styling (not manga panels, not memes, not regular images)
+• Follow ALL infographic instructions below - they override any conflicting instructions
+
+═══════════════════════════════════════════════════════════════\n\n`;
+
+    const basePrompt = `Transform this image into a professional, world-class ${variantName} anime cat girl infographic with Y2K aesthetic optimized for maximum engagement and visual appeal.${levelNote}
+
+Create a structured infographic layout with:
+• Clear visual hierarchy and sections
+• Charts, graphs, and data visualizations where appropriate
+• Engaging ${variantName.toLowerCase()} anime cat girl characters
+• Y2K aesthetic elements (sparkles, gradients, retro-futuristic design)
+• Professional infographic design principles
+
+Output must be a complete infographic, not a manga panel or meme.`;
+
+    const prompt = payload.customPrompt 
+      ? `${modeHeader}${payload.customPrompt.trim()}\n\n${basePrompt}`
+      : `${modeHeader}${basePrompt}`;
 
     // Call Gemini API for image generation
     const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=${geminiApiKey}`;

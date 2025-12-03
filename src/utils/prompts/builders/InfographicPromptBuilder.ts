@@ -19,7 +19,7 @@ export class InfographicPromptBuilder extends BasePromptBuilder {
   private variant: InfographicVariant;
   private intensity: InfographicIntensity;
 
-  constructor(variant: InfographicVariant = 'kawaii', intensity: InfographicIntensity = 1) {
+  constructor(variant: InfographicVariant = 'nekomimi', intensity: InfographicIntensity = 1) {
     super();
     this.variant = variant;
     this.intensity = intensity;

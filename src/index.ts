@@ -1061,11 +1061,14 @@ app.post('/v1/ai/generate', optionalAuthenticate, async (req: AuthenticatedReque
     }
 
     // Generate idempotency key from image + inputs (infographic mode only)
+    // Include variant and intensity to ensure different styles get different keys
     const idempotencyKey = generateIdempotencyKey(
       image, 
       customPrompt || '', 
       logContent || '', 
-      'infographic'
+      'infographic',
+      variant || 'nekomimi', // Default to nekomimi
+      intensity ?? 1 // Default to educational intensity
     );
 
     // Check service availability for graceful degradation

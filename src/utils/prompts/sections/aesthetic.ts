@@ -8,32 +8,16 @@
  * Standard Y2K aesthetic
  */
 export const Y2K_KAWAII_AESTHETIC = `Y2K KAWAII AESTHETIC:
-• Color palette: Vibrant Y2K kawaii colors:
-  - Pastels: Soft pink (#FFB6C1), lavender (#E6E6FA), baby blue (#87CEEB), mint green (#98FB98), peach (#FFDAB9)
-  - Holographic gradients: Iridescent rainbow effects (pink→purple→blue→green)
-  - Neon accents: Subtle neon pink, purple, cyan highlights
-• Visual effects:
-  - Holographic effects: Iridescent, rainbow-shifting surfaces
-  - Sparkles: Twinkling star effects scattered throughout
-  - Glitter: Shimmering particle effects
-  - Glow: Soft, ethereal glow around important elements
-  - Shimmer: Light-reflecting surfaces`;
+• Colors: Pastels (soft pink, lavender, baby blue, mint green, peach), holographic gradients (rainbow iridescent), neon accents (pink/purple/cyan)
+• Effects: Holographic rainbow-shifting surfaces, sparkles, glitter particles, soft glow, shimmer/light-reflecting surfaces`;
 
 /**
  * Y2K Sparkle Aesthetic Section
  * Maximum sparkle variant
  */
 export const Y2K_SPARKLE_AESTHETIC = `Y2K KAWAII AESTHETIC (MAXIMUM SPARKLE):
-• Color palette: Vibrant Y2K kawaii colors:
-  - Pastels: Soft pink (#FFB6C1), lavender (#E6E6FA), baby blue (#87CEEB), mint green (#98FB98), peach (#FFDAB9)
-  - Holographic gradients: Iridescent rainbow effects (pink→purple→blue→green)
-  - Neon accents: Subtle neon pink, purple, cyan highlights
-• Visual effects (MAXIMUM):
-  - Holographic effects: Iridescent, rainbow-shifting surfaces (enhanced)
-  - Sparkles: EXTRA twinkling star effects scattered throughout (maximum density)
-  - Glitter: EXTRA shimmering particle effects (maximum intensity)
-  - Glow: Soft, ethereal glow around important elements (enhanced)
-  - Shimmer: Light-reflecting surfaces (maximum reflectivity)`;
+• Colors: Pastels (soft pink, lavender, baby blue, mint green, peach), holographic gradients (rainbow iridescent), neon accents
+• Effects (MAXIMUM): Enhanced holographic surfaces, EXTRA sparkles (maximum density), EXTRA glitter (maximum intensity), enhanced glow, maximum shimmer/reflectivity`;
 
 /**
  * Transformation Consistency Section
