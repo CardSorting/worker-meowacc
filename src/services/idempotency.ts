@@ -289,24 +289,14 @@ export async function createJobAtomically(
         };
       }
 
-      // Verify job was created
-      const { jobStatus } = await import('./jobStatus.js');
-      const verifyJob = await jobStatus.get(jobId);
-      if (!verifyJob && attempt < maxRetries) {
-        console.warn(`Job creation verification failed, retrying (${attempt + 1}/${maxRetries})`, {
-          jobId,
-        });
-        await new Promise(resolve => setTimeout(resolve, retryDelay * (attempt + 1)));
-        continue;
-      }
-
-      if (!verifyJob) {
-        throw new Error('Job creation verification failed - job not found');
-      }
-
+      // OPTIMIZATION: Removed verification step - trust atomic RPC function
+      // The RPC function already handles atomicity, so verification is redundant
+      // This saves one database query per job creation
+      // If verification is needed, it can be done asynchronously or on-demand
+      
       return {
         created: true,
-        jobId: result.jobId,
+        jobId: result.jobId || jobId,
       };
     } catch (error: any) {
       lastError = error;

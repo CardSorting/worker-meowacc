@@ -1363,6 +1363,15 @@ app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunc
       }
     }
 
+    // OPTIMIZATION: Add cache headers for status checks to reduce server load
+    // Cache completed/failed jobs longer, pending/processing jobs shorter
+    if (job.status === 'completed' || job.status === 'failed') {
+      res.setHeader('Cache-Control', 'public, max-age=60'); // 1 minute for completed jobs
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=5'); // 5 seconds for active jobs
+    }
+    res.setHeader('ETag', `"${job.jobId}-${job.version || 1}"`);
+
     // OPTIMIZATION: Stream large responses (e.g., with base64 images) to reduce memory usage
     // Threshold: 100KB - responses larger than this will be streamed
     if (shouldStream(job, 100000)) {
