@@ -1,0 +1,131 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  annotations:
+    run.googleapis.com/client-name: gcloud
+    run.googleapis.com/client-version: 497.0.0
+    run.googleapis.com/ingress: all
+    run.googleapis.com/ingress-status: all
+    run.googleapis.com/operation-id: 9a31be47-fc88-48ab-87fd-4ffdd9667d08
+    run.googleapis.com/urls: '["https://meowacc-uploader-142624787797.us-central1.run.app","https://meowacc-uploader-ko73eq7jya-uc.a.run.app"]'
+    serving.knative.dev/creator: willcruzdesigner@gmail.com
+    serving.knative.dev/lastModifier: willcruzdesigner@gmail.com
+  creationTimestamp: '2025-11-29T21:19:25.655485Z'
+  generation: 16
+  labels:
+    cloud.googleapis.com/location: us-central1
+  name: meowacc-uploader
+  namespace: '142624787797'
+  resourceVersion: AAZFE8GxXoE
+  selfLink: /apis/serving.knative.dev/v1/namespaces/142624787797/services/meowacc-uploader
+  uid: 2faa2b6f-7464-4450-b7e8-37ab45276853
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/maxScale: '10'
+        run.googleapis.com/client-name: gcloud
+        run.googleapis.com/client-version: 497.0.0
+        run.googleapis.com/startup-cpu-boost: 'true'
+      labels:
+        client.knative.dev/nonce: jbrxdeveqg
+        run.googleapis.com/startupProbeType: Default
+    spec:
+      containerConcurrency: 80
+      containers:
+      - env:
+        - name: B2_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              key: latest
+              name: b2-key-id
+        - name: B2_APP_KEY
+          valueFrom:
+            secretKeyRef:
+              key: latest
+              name: b2-app-key
+        - name: B2_BUCKET_ID
+          valueFrom:
+            secretKeyRef:
+              key: latest
+              name: b2-bucket-id
+        - name: B2_BUCKET
+          valueFrom:
+            secretKeyRef:
+              key: latest
+              name: b2-bucket
+        - name: B2_PUBLIC_URL
+          valueFrom:
+            secretKeyRef:
+              key: latest
+              name: b2-public-url
+        - name: CLOUDAMQP_URL
+          valueFrom:
+            secretKeyRef:
+              key: latest
+              name: cloudamqp-url
+        - name: REDIS_URL
+          valueFrom:
+            secretKeyRef:
+              key: latest
+              name: redis-url
+        - name: WORKER_AUTH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              key: latest
+              name: worker-auth-token
+        - name: GEMINI_API_KEY
+          value: REDACTED_SECRET
+        - name: ALLOWED_ORIGINS
+          value: https://meowacc.com,https://www.meowacc.com
+        image: gcr.io/eggplays/meowacc-uploader:latest
+        ports:
+        - containerPort: 8080
+          name: http1
+        resources:
+          limits:
+            cpu: '1'
+            memory: 512Mi
+        startupProbe:
+          failureThreshold: 1
+          periodSeconds: 240
+          tcpSocket:
+            port: 8080
+          timeoutSeconds: 240
+      serviceAccountName: 142624787797-compute@developer.gserviceaccount.com
+      timeoutSeconds: 60
+  traffic:
+  - percent: 100
+    revisionName: meowacc-uploader-00009-rlm
+  - latestRevision: true
+    tag: restart-1764718046
+status:
+  address:
+    url: https://meowacc-uploader-ko73eq7jya-uc.a.run.app
+  conditions:
+  - lastTransitionTime: '2025-12-03T22:30:16.585857Z'
+    status: 'True'
+    type: Ready
+  - lastTransitionTime: '2025-12-03T22:30:15.054891Z'
+    message: |-
+      The user-provided container failed to start and listen on the port defined provided by the PORT=8080 environment variable within the allocated timeout. This can happen when the container port is misconfigured or if the timeout is too short. The health check timeout can be extended. Logs for this revision might contain more information.
+
+      Logs URL: https://console.cloud.google.com/logs/viewer?project=eggplays&resource=cloud_run_revision/service_name/meowacc-uploader/revision_name/meowacc-uploader-00013-c76&advancedFilter=resource.type%3D%22cloud_run_revision%22%0Aresource.labels.service_name%3D%22meowacc-uploader%22%0Aresource.labels.revision_name%3D%22meowacc-uploader-00013-c76%22 
+      For more troubleshooting guidance, see https://cloud.google.com/run/docs/troubleshooting#container-failed-to-start
+    reason: Retired
+    status: 'True'
+    type: ConfigurationsReady
+  - lastTransitionTime: '2025-12-03T22:30:16.351340Z'
+    status: 'True'
+    type: RoutesReady
+  latestCreatedRevisionName: meowacc-uploader-00014-7kb
+  latestReadyRevisionName: meowacc-uploader-00014-7kb
+  observedGeneration: 16
+  traffic:
+  - percent: 100
+    revisionName: meowacc-uploader-00009-rlm
+  - latestRevision: true
+    revisionName: meowacc-uploader-00014-7kb
+    tag: restart-1764718046
+    url: https://restart-1764718046---meowacc-uploader-ko73eq7jya-uc.a.run.app
+  url: https://meowacc-uploader-ko73eq7jya-uc.a.run.app
