@@ -55,7 +55,7 @@ B2_BUCKET=meowacc-archive            # Optional, bucket name
 B2_ENDPOINT=<your_endpoint>          # Optional, auto-detected
 B2_REGION=<your_region>              # Optional
 REDACTED_SECRET<public_url_base>      # Optional, for public file URLs
-ALLOWED_ORIGINS=https://meowacc.com,https://www.meowacc.com
+ALLOWED_ORIGINS=https://meowacc.com,https://www.meowacc.com  # Required for production - comma-separated list of allowed CORS origins
 ```
 
 **Note**: For Cloud Run deployments, use secrets (Option A) instead of environment variables for better security.

@@ -881,7 +881,8 @@ app.delete('/v1/user/files/:fileId', authenticateUser, async (req: Authenticated
 });
 
 // POST /v1/ai/analyze - Submit image analysis job
-app.post('/v1/ai/analyze', optionalAuthenticate, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+// SECURITY: Require authentication for AI endpoints
+app.post('/v1/ai/analyze', authenticateUser, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const requestId = (req as any).requestId;
 
   try {
@@ -1068,7 +1069,8 @@ app.post('/v1/ai/analyze', optionalAuthenticate, async (req: AuthenticatedReques
 });
 
 // POST /v1/ai/generate - Submit image generation job
-app.post('/v1/ai/generate', optionalAuthenticate, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+// SECURITY: Require authentication for AI endpoints
+app.post('/v1/ai/generate', authenticateUser, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const requestId = (req as any).requestId;
 
   try {

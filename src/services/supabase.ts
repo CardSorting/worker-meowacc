@@ -283,7 +283,10 @@ class SupabaseService {
 
     try {
       await SupabaseService.executeWithCircuitBreaker(
-        () => client.from('jobs').select('job_id').limit(1),
+        async () => {
+          const result = await client.from('jobs').select('job_id').limit(1);
+          return result;
+        },
         'health_check'
       );
       return true;

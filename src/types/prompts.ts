@@ -1,6 +1,7 @@
 // Shared type definitions for prompt enhancement
 // Simplified to only support infographic mode
 
+export type ModeType = 'infographic' | 'manga-panel' | 'meme' | 'standard';
 export type InfographicVariant = 'kawaii' | 'nekomimi' | 'y2k-sparkle';
 export type InfographicIntensity = 1 | 2; // 1 = subtle, 2 = overzealous storyboard
 

@@ -20,13 +20,27 @@ if ! supabase projects list &> /dev/null; then
   exit 1
 fi
 
-# Get project ID from environment or prompt
-PROJECT_ID="${SUPABASE_PROJECT_ID:-ncfeqbpzbfvpnngpargs}"
+# Get project ID from environment or extract from SUPABASE_URL
+PROJECT_ID="${SUPABASE_PROJECT_ID}"
 
+# Try to extract from SUPABASE_URL if available
 if [ -z "$PROJECT_ID" ]; then
-  echo "Enter your Supabase project ID:"
-  read PROJECT_ID
+  if [ -f "../.env" ]; then
+    SUPABASE_URL=$(grep "^SUPABASE_URL=" ../.env | cut -d '=' -f2- | tr -d '"' | tr -d "'" | tr -d ' ' || echo "")
+    if [ -n "$SUPABASE_URL" ]; then
+      # Extract project ref from URL like https://xxxxx.supabase.co
+      PROJECT_ID=$(echo "$SUPABASE_URL" | sed -E 's|https://([^.]+)\.supabase\.co.*|\1|')
+      if [ "$PROJECT_ID" = "$SUPABASE_URL" ]; then
+        PROJECT_ID=""
+      fi
+    fi
+  fi
 fi
+
+# Fall back to default if still not found
+PROJECT_ID="${PROJECT_ID:-ncfeqbpzbfvpnngpargs}"
+
+echo "Using project ID: $PROJECT_ID"
 
 # Deploy analyze job function
 echo "📦 Deploying process-analyze-job function..."

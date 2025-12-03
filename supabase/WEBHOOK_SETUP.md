@@ -6,6 +6,10 @@ This guide explains how to set up database webhooks in Supabase to automatically
 
 Database webhooks automatically invoke Edge Functions when specific database events occur. In this case, we set up webhooks to trigger Edge Functions when jobs are inserted into the `job_queue` table.
 
+**✅ Webhooks have been set up via migration `008_setup_webhooks.sql`**
+
+The webhooks are configured as database triggers that use `pg_net` to asynchronously call Edge Functions when jobs are queued.
+
 ## Prerequisites
 
 1. Edge Functions deployed (see `supabase/README.md`)
@@ -14,73 +18,83 @@ Database webhooks automatically invoke Edge Functions when specific database eve
 
 ## Setup Steps
 
-### Step 1: Get Your Service Role Key
+### Step 1: Configure Service Role Key
+
+The webhook triggers need the service role key to authenticate with Edge Functions. Set it up using one of these methods:
+
+**Option A: Using the setup script (Recommended)**
+
+```bash
+# Get your service role key from:
+# https://app.supabase.com/project/ncfeqbpzbfvpnngpargs/settings/api
+
+# Run the setup script
+./supabase/setup-webhook-service-key.sh YOUR_SERVICE_ROLE_KEY
+
+# Or set it as an environment variable first
+export SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+./supabase/setup-webhook-service-key.sh
+```
+
+**Option B: Using Supabase SQL Editor**
 
 1. Go to your Supabase project: https://app.supabase.com/project/ncfeqbpzbfvpnngpargs
-2. Navigate to **Settings** → **API**
-3. Copy the **service_role** key (secret) - you'll need this for webhook headers
+2. Navigate to **SQL Editor**
+3. Get your service role key from **Settings** → **API**
+4. Run this SQL command:
 
-### Step 2: Get Edge Function URLs
+```sql
+ALTER DATABASE postgres SET app.service_role_key = 'your-service-role-key-here';
+```
+
+**Option C: Using psql**
+
+```bash
+psql "postgresql://postgres:[password]@db.ncfeqbpzbfvpnngpargs.supabase.co:5432/postgres" \
+  -c "ALTER DATABASE postgres SET app.service_role_key = 'your-service-role-key-here';"
+```
+
+### Step 2: Verify Webhook Setup
+
+The webhooks are already configured via migration. Verify they exist:
+
+```sql
+-- Check triggers
+SELECT trigger_name, event_manipulation, event_object_table
+FROM information_schema.triggers 
+WHERE event_object_table = 'job_queue' AND trigger_name LIKE '%webhook%';
+
+-- Should show:
+-- webhook_analyze_job_trigger
+-- webhook_generate_job_trigger
+```
+
+### Step 3: Edge Function URLs
 
 Your Edge Functions are available at:
 - Analyze: `https://ncfeqbpzbfvpnngpargs.supabase.co/functions/v1/process-analyze-job`
 - Generate: `https://ncfeqbpzbfvpnngpargs.supabase.co/functions/v1/process-generate-job`
 
-Replace `ncfeqbpzbfvpnngpargs` with your actual project reference.
+These URLs are already configured in the webhook triggers.
 
-### Step 3: Create Webhook for Analyze Jobs
+### Step 4: How Webhooks Work
 
-1. Go to **Database** → **Webhooks** in Supabase dashboard
-2. Click **Create Webhook**
-3. Configure as follows:
+The webhooks are implemented as database triggers that:
 
-   **Basic Settings:**
-   - **Name**: `process-analyze-jobs`
-   - **Table**: `job_queue`
-   - **Events**: Select `INSERT`
-
-   **HTTP Request:**
-   - **URL**: `https://ncfeqbpzbfvpnngpargs.supabase.co/functions/v1/process-analyze-job`
-   - **Method**: `POST`
-   - **Headers**:
-     ```
-     Authorization: Bearer YOUR_SERVICE_ROLE_KEY
-     Content-Type: application/json
-     ```
-   - **Body** (JSON):
+1. **Listen for INSERT events** on the `job_queue` table
+2. **Filter by queue name and status**:
+   - `webhook_analyze_job_trigger`: Triggers when `queue_name = 'ai.analyze' AND status = 'pending'`
+   - `webhook_generate_job_trigger`: Triggers when `queue_name = 'ai.generate' AND status = 'pending'`
+3. **Call Edge Functions asynchronously** using `pg_net.http_post`
+4. **Send payload** in format:
      ```json
      {
-       "jobId": "{{job_id}}",
-       "payload": {{payload}}
+     "jobId": "job-id-here",
+     "payload": { ... }
      }
      ```
 
-   **Filter** (optional but recommended):
-   ```
-   queue_name = 'ai.analyze' AND status = 'pending'
-   ```
-
-4. Click **Save**
-
-### Step 4: Create Webhook for Generate Jobs
-
-Repeat Step 3 with these changes:
-
-   **Basic Settings:**
-   - **Name**: `process-generate-jobs`
-   - **Table**: `job_queue`
-   - **Events**: Select `INSERT`
-
-   **HTTP Request:**
-   - **URL**: `https://ncfeqbpzbfvpnngpargs.supabase.co/functions/v1/process-generate-job`
-   - **Method**: `POST`
-   - **Headers**: Same as above
-   - **Body**: Same as above
-
-   **Filter**:
-   ```
-   queue_name = 'ai.generate' AND status = 'pending'
-   ```
+The triggers use `pg_net` extension for asynchronous HTTP requests, so they won't block database operations.
 
 ## Webhook Body Template Variables
 
@@ -130,48 +144,31 @@ Supabase webhooks support template variables:
 - Check Edge Function logs for errors
 - Verify service role key is correct
 
-## Alternative: Database Triggers
+## Webhook Implementation Details
 
-If webhooks are not available or not working, you can use database triggers with `pg_net` extension:
+The webhooks are implemented using database triggers with the `pg_net` extension:
+
+- **Trigger Functions**: `trigger_webhook_analyze_job()` and `trigger_webhook_generate_job()`
+- **Helper Function**: `get_service_role_key()` - retrieves the service role key from database configuration
+- **Extension**: `pg_net` (already enabled) - provides asynchronous HTTP requests
+
+The triggers are defined in migration `008_setup_webhooks.sql` and are automatically applied when migrations run.
+
+### Viewing Webhook Code
+
+You can view the trigger functions in Supabase SQL Editor:
 
 ```sql
--- Enable pg_net extension
-CREATE EXTENSION IF NOT EXISTS pg_net;
+-- View analyze webhook function
+SELECT pg_get_functiondef(oid) 
+FROM pg_proc 
+WHERE proname = 'trigger_webhook_analyze_job';
 
--- Create trigger function
-CREATE OR REPLACE FUNCTION trigger_edge_function()
-RETURNS TRIGGER AS $$
-BEGIN
-    -- Call Edge Function via HTTP
-    PERFORM net.http_post(
-        url := CASE 
-            WHEN NEW.queue_name = 'ai.analyze' THEN 
-                'https://ncfeqbpzbfvpnngpargs.supabase.co/functions/v1/process-analyze-job'
-            WHEN NEW.queue_name = 'ai.generate' THEN 
-                'https://ncfeqbpzbfvpnngpargs.supabase.co/functions/v1/process-generate-job'
-        END,
-        headers := jsonb_build_object(
-            'Authorization', 'Bearer ' || current_setting('app.service_role_key'),
-            'Content-Type', 'application/json'
-        ),
-        body := jsonb_build_object(
-            'jobId', NEW.job_id,
-            'payload', NEW.payload
-        )
-    );
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
--- Create trigger
-CREATE TRIGGER job_queue_insert_trigger
-    AFTER INSERT ON job_queue
-    FOR EACH ROW
-    WHEN (NEW.status = 'pending')
-    EXECUTE FUNCTION trigger_edge_function();
+-- View generate webhook function
+SELECT pg_get_functiondef(oid) 
+FROM pg_proc 
+WHERE proname = 'trigger_webhook_generate_job';
 ```
-
-**Note**: This requires `pg_net` extension which may not be available on all Supabase plans.
 
 ## Monitoring
 
