@@ -1,5 +1,11 @@
 # Cloud Build configuration for automated deployments
 # Follows Cloud Run best practices for CI/CD
+#
+# Usage:
+#   gcloud builds submit --config=cloudbuild.yaml \
+#     --substitutions=SHORT_SHA=$(git rev-parse --short HEAD),BRANCH_NAME=$(git branch --show-current)
+#
+# Secrets should be set up using setup-secrets-unified.sh before deploying
 
 options:
   # Use machine type optimized for Docker builds
@@ -36,31 +42,70 @@ steps:
     timeout: '600s'
     
   # Deploy container image to Cloud Run with best practices
+  # Note: This uses a script that dynamically detects available secrets
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'deploy-cloud-run'
-    entrypoint: gcloud
+    entrypoint: 'bash'
     args:
-      - 'run'
-      - 'deploy'
-      - 'meowacc-uploader'
-      - '--image=gcr.io/$PROJECT_ID/meowacc-uploader:$SHORT_SHA'
-      - '--region=us-central1'
-      - '--platform=managed'
-      - '--allow-unauthenticated'
-      - '--memory=512Mi'
-      - '--cpu=1'
-      - '--timeout=60s'
-      - '--max-instances=10'
-      - '--min-instances=0'
-      - '--concurrency=80'
-      - '--port=8080'
-      # Health check configuration
-      - '--health-check-path=/health'
-      # Use Cloud Run secrets for B2 credentials (if they exist)
-      # These should be set up using setup-secrets.sh before deploying
-      - '--update-secrets=B2_KEY_ID=b2-key-id:latest,B2_APP_KEY=b2-app-key:latest,B2_BUCKET_ID=b2-bucket-id:latest'
-      # Revision annotations for better tracking
-      - '--revision-annotations=commit-sha=$SHORT_SHA,commit-branch=$BRANCH_NAME'
+      - '-c'
+      - |
+        # Build secrets array dynamically
+        SECRETS_ARRAY=()
+        
+        # Function to check if secret exists
+        check_secret() {
+          gcloud secrets describe "$1" --project="$$PROJECT_ID" &>/dev/null
+        }
+        
+        # Required Supabase secrets
+        if check_secret "supabase-url" && check_secret "supabase-service-role-key"; then
+          SECRETS_ARRAY+=("SUPABASE_URL=supabase-url:latest")
+          SECRETS_ARRAY+=("SUPABASE_SERVICE_ROLE_KEY=supabase-service-role-key:latest")
+          
+          # Optional secrets
+          check_secret "supabase-storage-bucket" && SECRETS_ARRAY+=("SUPABASE_STORAGE_BUCKET=supabase-storage-bucket:latest")
+          check_secret "REDACTED_SECRET" && SECRETS_ARRAY+=("GEMINI_API_KEY=REDACTED_SECRET:latest")
+          check_secret "redis-url" && SECRETS_ARRAY+=("REDIS_URL=redis-url:latest")
+          check_secret "cloudamqp-url" && SECRETS_ARRAY+=("CLOUDAMQP_URL=cloudamqp-url:latest")
+          check_secret "allowed-origins" && SECRETS_ARRAY+=("ALLOWED_ORIGINS=allowed-origins:latest")
+        else
+          echo "ERROR: Required secrets (supabase-url, supabase-service-role-key) not found!"
+          echo "Set up secrets using: ./setup-secrets-unified.sh"
+          exit 1
+        fi
+        
+        # Build deployment command
+        DEPLOY_CMD="gcloud run deploy meowacc-uploader \
+          --image=gcr.io/$$PROJECT_ID/meowacc-uploader:$$SHORT_SHA \
+          --region=us-central1 \
+          --platform=managed \
+          --allow-unauthenticated \
+          --memory=512Mi \
+          --cpu=1 \
+          --timeout=60s \
+          --max-instances=10 \
+          --min-instances=0 \
+          --concurrency=80 \
+          --port=8080"
+        
+        # Add secrets if available
+        if [ $${#SECRETS_ARRAY[@]} -gt 0 ]; then
+          SECRETS_STRING=$(IFS=,; echo "$${SECRETS_ARRAY[*]}")
+          DEPLOY_CMD="$$DEPLOY_CMD --update-secrets=$$SECRETS_STRING"
+        fi
+        
+        # Add revision annotations
+        if [ -n "$$SHORT_SHA" ]; then
+          ANNOTATIONS="commit-sha=$$SHORT_SHA"
+          [ -n "$$BRANCH_NAME" ] && ANNOTATIONS="$$ANNOTATIONS,commit-branch=$$BRANCH_NAME"
+          DEPLOY_CMD="$$DEPLOY_CMD --revision-annotations=$$ANNOTATIONS"
+        fi
+        
+        # Execute deployment
+        eval $$DEPLOY_CMD
+    env:
+      - 'SHORT_SHA=$SHORT_SHA'
+      - 'BRANCH_NAME=$BRANCH_NAME'
     waitFor: ['push-sha-tag', 'push-latest-tag']
     timeout: '600s'
 
@@ -70,4 +115,3 @@ images:
 
 # Build timeout
 timeout: '1800s'  # 30 minutes total
-
