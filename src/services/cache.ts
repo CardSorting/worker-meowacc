@@ -105,6 +105,46 @@ class CacheService {
   }
 
   /**
+   * OPTIMIZATION: Delete multiple keys matching a pattern
+   * Useful for invalidating related cache entries
+   */
+  deletePattern(pattern: string | RegExp): number {
+    let deleted = 0;
+    const regex = typeof pattern === 'string' 
+      ? new RegExp(pattern.replace(/\*/g, '.*'))
+      : pattern;
+
+    for (const key of this.cache.keys()) {
+      if (regex.test(key)) {
+        this.cache.delete(key);
+        deleted++;
+      }
+    }
+
+    if (deleted > 0) {
+      this.metrics.entries = this.cache.size;
+    }
+
+    return deleted;
+  }
+
+  /**
+   * OPTIMIZATION: Invalidate cache entries related to a job
+   * Invalidates job status, queue depth, and related entries
+   */
+  invalidateJobRelated(jobId: string): void {
+    const patterns = [
+      `job:${jobId}`,
+      `queue_update:${jobId}`,
+      `idempotency:.*`, // Note: This is broad, but idempotency keys are short-lived
+    ];
+
+    for (const pattern of patterns) {
+      this.deletePattern(pattern);
+    }
+  }
+
+  /**
    * Clear all cache entries
    */
   clear(): void {

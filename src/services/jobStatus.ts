@@ -240,8 +240,28 @@ export const jobStatus = {
         'updateJob'
       );
 
-      // Invalidate cache after update
-      cacheService.delete(`job:${jobId}`);
+      // OPTIMIZATION: Smart cache invalidation - only invalidate if status changed
+      // This prevents unnecessary cache misses when updating non-critical fields
+      const statusChanged = updates.status !== undefined && updates.status !== job.status;
+      const resultChanged = updates.result !== undefined;
+      const errorChanged = updates.error !== undefined;
+      
+      // Only invalidate if status, result, or error changed (critical fields)
+      if (statusChanged || resultChanged || errorChanged) {
+        cacheService.delete(`job:${jobId}`);
+      }
+      // For other updates (like queue position), update cache in place if it exists
+      else {
+        const cached = cacheService.get<JobInfo>(`job:${jobId}`);
+        if (cached) {
+          // Update cached value in place to avoid cache miss
+          const updatedCache = { ...cached, ...updates };
+          // Get original TTL or use default
+          const entry = (cacheService as any).cache.get(`job:${jobId}`);
+          const remainingTTL = entry ? Math.max(0, entry.expiresAt - Date.now()) : 30000;
+          cacheService.set(`job:${jobId}`, updatedCache, remainingTTL);
+        }
+      }
       
       return true;
     } catch (error) {
@@ -397,30 +417,61 @@ export const jobStatus = {
 
   /**
    * Get multiple jobs by IDs (batch operation)
+   * OPTIMIZATION: Uses single database query with caching
    */
   async getMany(jobIds: string[]): Promise<Map<string, JobInfo>> {
-    const supabase = SupabaseService.getInstance();
-    if (!supabase || jobIds.length === 0) {
+    if (jobIds.length === 0) {
       return new Map();
     }
 
+    // OPTIMIZATION: Check cache first for all job IDs
+    const jobs = new Map<string, JobInfo>();
+    const uncachedIds: string[] = [];
+
+    for (const jobId of jobIds) {
+      const cached = cacheService.get<JobInfo>(`job:${jobId}`);
+      if (cached) {
+        jobs.set(jobId, cached);
+      } else {
+        uncachedIds.push(jobId);
+      }
+    }
+
+    // If all jobs are cached, return immediately
+    if (uncachedIds.length === 0) {
+      return jobs;
+    }
+
+    // OPTIMIZATION: Batch query for uncached jobs
+    const supabase = SupabaseService.getInstance();
+    if (!supabase) {
+      return jobs; // Return cached jobs only
+    }
+
     try {
-      const { data, error } = await SupabaseService.executeWithCircuitBreaker(
+      const { data, error } = await measureExecution(
+        'get_many_jobs',
+        'query_latency',
         async () => {
-          return await supabase
-            .from('jobs')
-            .select('*')
-            .in('job_id', jobIds)
-            .gt('expires_at', new Date().toISOString());
+          return await SupabaseService.executeWithCircuitBreaker(
+            async () => {
+              return await supabase
+                .from('jobs')
+                .select('*')
+                .in('job_id', uncachedIds)
+                .gt('expires_at', new Date().toISOString());
+            },
+            'getManyJobs'
+          );
         },
-        'getManyJobs'
+        { jobCount: uncachedIds.length }
       );
 
       if (error) throw error;
 
-      const jobs = new Map<string, JobInfo>();
+      // Process results and cache them
       (data || []).forEach((row: any) => {
-        jobs.set(row.job_id, {
+        const jobInfo: JobInfo = {
           jobId: row.job_id,
           status: row.status as JobStatus,
           createdAt: row.created_at,
@@ -438,13 +489,21 @@ export const jobStatus = {
           retryCount: row.retry_count || undefined,
           apiCallDuration: row.api_call_duration || undefined,
           totalDuration: row.total_duration || undefined,
-        });
+        };
+
+        jobs.set(row.job_id, jobInfo);
+
+        // OPTIMIZATION: Cache each job with appropriate TTL
+        const ttl = jobInfo.status === 'completed' || jobInfo.status === 'failed' 
+          ? 300000 // 5 minutes for final states
+          : 30000; // 30 seconds for pending/processing
+        cacheService.set(`job:${row.job_id}`, jobInfo, ttl);
       });
 
       return jobs;
     } catch (error) {
       console.error('Error getting multiple jobs:', error);
-      return new Map();
+      return jobs; // Return cached jobs even if query fails
     }
   },
 
