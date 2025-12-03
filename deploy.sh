@@ -95,6 +95,60 @@ gcloud builds submit --tag gcr.io/$GCP_PROJECT_ID/$SERVICE_NAME
 
 echo -e "${GREEN}🚀 Deploying to Cloud Run...${NC}"
 
+# Check if service exists
+SERVICE_EXISTS=false
+if gcloud run services describe "$SERVICE_NAME" --region="$REGION" --project="$GCP_PROJECT_ID" &>/dev/null; then
+    SERVICE_EXISTS=true
+fi
+
+# Check for conflicting environment variables if migrating to secrets
+if [ "$USE_SECRETS" = true ] && [ "$SERVICE_EXISTS" = true ]; then
+    # Get current env vars from service (semicolon or newline separated)
+    CURRENT_ENV_VARS_RAW=$(gcloud run services describe "$SERVICE_NAME" \
+        --region="$REGION" \
+        --project="$GCP_PROJECT_ID" \
+        --format='value(spec.template.spec.containers[0].env[].name)' 2>/dev/null || echo "")
+    
+    # Convert semicolon-separated to newline-separated for easier parsing
+    CURRENT_ENV_VARS=$(echo "$CURRENT_ENV_VARS_RAW" | tr ';' '\n' | grep -v "^$")
+    
+    # Variables that might conflict when migrating to secrets
+    CONFLICTING_VARS=("SUPABASE_URL" "SUPABASE_SERVICE_ROLE_KEY" "SUPABASE_STORAGE_BUCKET" \
+        "GEMINI_API_KEY" "REDIS_URL" "CLOUDAMQP_URL" "ALLOWED_ORIGINS")
+    
+    ENV_VARS_TO_CLEAR=()
+    for var in "${CONFLICTING_VARS[@]}"; do
+        # Check if this variable exists as env var and we want to set it as secret
+        if echo "$CURRENT_ENV_VARS" | grep -q "^${var}$"; then
+            # Check if we're setting this as a secret
+            for secret_entry in "${SECRETS_ARRAY[@]}"; do
+                if [[ "$secret_entry" == "${var}="* ]]; then
+                    ENV_VARS_TO_CLEAR+=("$var")
+                    echo -e "${YELLOW}  ⚠ Found env var '$var' that conflicts with secret${NC}"
+                    break
+                fi
+            done
+        fi
+    done
+    
+    # Remove conflicting env vars before deployment (must be done separately)
+    if [ ${#ENV_VARS_TO_CLEAR[@]} -gt 0 ]; then
+        CLEAR_VARS_STRING=$(IFS=,; echo "${ENV_VARS_TO_CLEAR[*]}")
+        echo -e "${YELLOW}⚠️  Removing conflicting environment variables: ${ENV_VARS_TO_CLEAR[*]}${NC}"
+        if gcloud run services update "$SERVICE_NAME" \
+            --region="$REGION" \
+            --project="$GCP_PROJECT_ID" \
+            --remove-env-vars="$CLEAR_VARS_STRING" \
+            --quiet 2>&1; then
+            echo -e "${GREEN}  ✓ Successfully removed conflicting env vars${NC}"
+            # Wait a moment for the update to propagate
+            sleep 2
+        else
+            echo -e "${YELLOW}  ⚠ Warning: Failed to remove some env vars, continuing anyway...${NC}"
+        fi
+    fi
+fi
+
 # Build the gcloud run deploy command
 DEPLOY_CMD="gcloud run deploy $SERVICE_NAME \
   --image gcr.io/$GCP_PROJECT_ID/$SERVICE_NAME:latest \

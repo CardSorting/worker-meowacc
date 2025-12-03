@@ -180,6 +180,48 @@ if check_secret "supabase-url" && check_secret "supabase-service-role-key"; then
     fi
 fi
 
+# Check for conflicting environment variables if migrating to secrets
+ENV_VARS_TO_CLEAR=()
+if [ "$USE_SECRETS" = true ] && [ "$SERVICE_EXISTS" = true ]; then
+    echo -e "${BLUE}🔍 Checking for conflicting environment variables...${NC}"
+    
+    # Get current env vars from service (semicolon or newline separated)
+    CURRENT_ENV_VARS_RAW=$(gcloud run services describe "$SERVICE_NAME" \
+        --region="$REGION" \
+        --project="$GCP_PROJECT_ID" \
+        --format='value(spec.template.spec.containers[0].env[].name)' 2>/dev/null || echo "")
+    
+    # Convert semicolon-separated to newline-separated for easier parsing
+    CURRENT_ENV_VARS=$(echo "$CURRENT_ENV_VARS_RAW" | tr ';' '\n' | grep -v "^$")
+    
+    # Variables that might conflict when migrating to secrets
+    CONFLICTING_VARS=("SUPABASE_URL" "SUPABASE_SERVICE_ROLE_KEY" "SUPABASE_STORAGE_BUCKET" \
+        "GEMINI_API_KEY" "REDIS_URL" "CLOUDAMQP_URL" "ALLOWED_ORIGINS")
+    
+    for var in "${CONFLICTING_VARS[@]}"; do
+        # Check if this variable exists as env var and we want to set it as secret
+        if echo "$CURRENT_ENV_VARS" | grep -q "^${var}$"; then
+            # Check if we're setting this as a secret
+            for secret_entry in "${SECRETS_ARRAY[@]}"; do
+                if [[ "$secret_entry" == "${var}="* ]]; then
+                    ENV_VARS_TO_CLEAR+=("$var")
+                    echo -e "${YELLOW}  ⚠ Found env var '$var' that conflicts with secret - will remove${NC}"
+                    break
+                fi
+            done
+        fi
+    done
+    
+    # Note: We'll remove conflicting env vars in the same deploy command below
+    # This avoids creating a broken revision
+    if [ ${#ENV_VARS_TO_CLEAR[@]} -gt 0 ]; then
+        CLEAR_VARS_STRING=$(IFS=,; echo "${ENV_VARS_TO_CLEAR[*]}")
+        echo -e "${YELLOW}  ⚠ Will remove env vars and set as secrets in single deployment: ${ENV_VARS_TO_CLEAR[*]}${NC}"
+    else
+        echo -e "${GREEN}  ✓ No conflicting environment variables found${NC}"
+    fi
+fi
+
 # Build deployment command
 DEPLOY_CMD="gcloud run deploy $SERVICE_NAME \
   --image $DEPLOY_IMAGE \
@@ -193,6 +235,12 @@ DEPLOY_CMD="gcloud run deploy $SERVICE_NAME \
   --min-instances ${MIN_INSTANCES:-0} \
   --concurrency ${CONCURRENCY:-80} \
   --port 8080"
+
+# Remove conflicting env vars in the same deploy command (before adding secrets)
+if [ ${#ENV_VARS_TO_CLEAR[@]} -gt 0 ]; then
+    CLEAR_VARS_STRING=$(IFS=,; echo "${ENV_VARS_TO_CLEAR[*]}")
+    DEPLOY_CMD="$DEPLOY_CMD --remove-env-vars=$CLEAR_VARS_STRING"
+fi
 
 # Add secrets
 if [ "$USE_SECRETS" = true ] && [ ${#SECRETS_ARRAY[@]} -gt 0 ]; then
