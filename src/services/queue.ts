@@ -138,6 +138,61 @@ class SupabaseQueueService {
   }
 
   /**
+   * OPTIMIZATION: Get queue depth and processing count in parallel
+   * This reduces database round trips by executing queries in parallel
+   * Note: This is different from getQueueMetrics() which returns QueueMetrics
+   */
+  async getQueueDepthAndProcessingCount(queue: string, jobType?: 'analyze' | 'generate'): Promise<{
+    queueDepth: number;
+    processingCount: number;
+  }> {
+    const supabase = SupabaseService.getInstance();
+    if (!supabase) {
+      return { queueDepth: 0, processingCount: 0 };
+    }
+
+    try {
+      // Execute both queries in parallel for better performance
+      const [queueDepthResult, processingCountResult] = await Promise.all([
+        // Get queue depth
+        SupabaseService.executeWithCircuitBreaker(
+          async () => {
+            const { data, error } = await supabase.rpc('get_queue_depth', { p_queue_name: queue });
+            if (error) throw error;
+            return data || 0;
+          },
+          'getQueueDepth'
+        ).catch(() => 0),
+        // Get processing count (only if jobType provided)
+        jobType
+          ? SupabaseService.executeWithCircuitBreaker(
+              async () => {
+                const { count, error } = await supabase
+                  .from('jobs')
+                  .select('job_id', { count: 'exact', head: true })
+                  .eq('status', 'processing')
+                  .eq('type', jobType)
+                  .gt('expires_at', new Date().toISOString());
+                
+                if (error) throw error;
+                return count || 0;
+              },
+              'getProcessingCount'
+            ).catch(() => 0)
+          : Promise.resolve(0),
+      ]);
+
+      return {
+        queueDepth: queueDepthResult || 0,
+        processingCount: processingCountResult || 0,
+      };
+    } catch (error) {
+      console.error(`Error getting queue metrics for ${queue}:`, error);
+      return { queueDepth: 0, processingCount: 0 };
+    }
+  }
+
+  /**
    * Dequeue a job from the queue
    * Uses SELECT FOR UPDATE SKIP LOCKED for concurrent processing
    */

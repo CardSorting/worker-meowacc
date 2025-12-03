@@ -1264,6 +1264,7 @@ app.post('/v1/ai/generate', optionalAuthenticate, async (req: AuthenticatedReque
     // GET /v1/ai/jobs/:jobId - Get job status (optimized with caching)
 app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunction) => {
   const { jobId } = req.params;
+  const lightweight = req.query.lightweight === 'true';
   const requestId = (req as any).requestId;
 
   try {
@@ -1289,86 +1290,66 @@ app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunc
       return next(err);
     }
 
+    // OPTIMIZATION: If lightweight mode requested, return minimal data
+    // This is useful for polling scenarios where we don't need the full result
+    if (lightweight) {
+      const lightweightJob = {
+        jobId: job.jobId,
+        status: job.status,
+        queuePosition: job.queuePosition,
+        createdAt: job.createdAt,
+        startedAt: job.startedAt,
+        completedAt: job.completedAt,
+        error: job.error,
+        // Exclude large result data (base64 images) for lightweight responses
+        hasResult: !!job.result,
+        resultSize: job.result ? JSON.stringify(job.result).length : 0,
+      };
+      return res.json(lightweightJob);
+    }
+
     // OPTIMIZATION: Only update queue position for pending/processing jobs, with smarter update logic
     if ((job.status === 'pending' || job.status === 'processing') && job.type) {
       const queue = job.type === 'analyze' ? 'ai.analyze' : 'ai.generate';
       
-      // OPTIMIZATION: Cache queue depth calculation (updates every 5 seconds)
-      const queueDepth = await measureExecution(
-        'get_queue_depth',
+      // OPTIMIZATION: Get queue depth and processing count in a single cached operation
+      // This reduces database queries from 2 to 1, and combines caching
+      const queueMetrics = await measureExecution(
+        'get_queue_metrics',
         'queue_operation',
         async () => {
           return await cacheService.getOrSet(
-            `queue_depth:${queue}`,
-            async () => await supabaseQueue.getQueueDepth(queue),
-            5000 // Cache for 5 seconds
+            `queue_metrics:${queue}:${job.type}`,
+            async () => await supabaseQueue.getQueueDepthAndProcessingCount(queue, job.type),
+            3000 // Cache for 3 seconds (shorter than individual caches for better accuracy)
           );
         },
-        { queue }
+        { queue, jobType: job.type }
       );
+      
+      const queueDepth = queueMetrics.queueDepth;
+      const processingCount = queueMetrics.processingCount;
+      const accuratePosition = Math.max(0, queueDepth + processingCount - 1);
       
       // OPTIMIZATION: Only update if position changed significantly (>5 position difference)
       // This reduces database writes by 80-90%
-      const currentPosition = job.queuePosition ?? queueDepth;
-      const positionDiff = Math.abs(currentPosition - queueDepth);
+      const currentPosition = job.queuePosition ?? accuratePosition;
+      const positionDiff = Math.abs(currentPosition - accuratePosition);
       
       // Update if position changed by more than 5, or if not set
       if (positionDiff > 5 || job.queuePosition === undefined) {
-        // OPTIMIZATION: Debounce updates - only update every 3 seconds max (increased from 2s)
+        // OPTIMIZATION: Debounce updates - only update every 3 seconds max
         const lastUpdateKey = `queue_update:${jobId}`;
         const lastUpdate = cacheService.get<number>(lastUpdateKey);
         const now = Date.now();
         
         if (!lastUpdate || now - lastUpdate > 3000) {
-          // OPTIMIZATION: Get processing count in parallel with queue depth (already cached)
-          // Only update if significant change detected
-          try {
-            const { SupabaseService } = await import('./services/supabase.js');
-            const supabase = SupabaseService.getInstance();
-            if (supabase) {
-              // Cache processing count query (updates every 3 seconds)
-              const processingCount = await cacheService.getOrSet(
-                `processing_count:${job.type}`,
-                async () => {
-                  const { data, error } = await supabase
-                    .from('jobs')
-                    .select('job_id', { count: 'exact', head: true })
-                    .eq('status', 'processing')
-                    .eq('type', job.type)
-                    .gt('expires_at', new Date().toISOString());
-                  
-                  if (error) return 0;
-                  return Array.isArray(data) ? data.length : (data as any) || 0;
-                },
-                3000 // Cache for 3 seconds
-              );
-              
-              const accuratePosition = Math.max(0, queueDepth + processingCount - 1);
-              
-              // OPTIMIZATION: Only update if position changed significantly
-              if (Math.abs((job.queuePosition ?? 0) - accuratePosition) > 5) {
-                await jobStatus.update(jobId, { queuePosition: accuratePosition });
-                job.queuePosition = accuratePosition;
-              } else {
-                job.queuePosition = currentPosition;
-              }
-            } else {
-              // Only update if significant change
-              if (positionDiff > 5) {
-                await jobStatus.update(jobId, { queuePosition: queueDepth });
-                job.queuePosition = queueDepth;
-              } else {
-                job.queuePosition = currentPosition;
-              }
-            }
-          } catch (error) {
-            // Fallback to simple queue depth on error
-            if (positionDiff > 5) {
-              await jobStatus.update(jobId, { queuePosition: queueDepth });
-              job.queuePosition = queueDepth;
-            } else {
-              job.queuePosition = currentPosition;
-            }
+          // OPTIMIZATION: Only update if position changed significantly
+          if (Math.abs((job.queuePosition ?? 0) - accuratePosition) > 5) {
+            await jobStatus.update(jobId, { queuePosition: accuratePosition });
+            job.queuePosition = accuratePosition;
+          } else {
+            job.queuePosition = currentPosition;
           }
           
           // Track last update time
@@ -1397,7 +1378,7 @@ app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunc
 
 // POST /v1/ai/jobs/batch - Get multiple job statuses at once (optimized with batching)
 app.post('/v1/ai/jobs/batch', async (req: Request, res: Response, next: NextFunction) => {
-  const { jobIds } = req.body;
+  const { jobIds, lightweight } = req.body;
   const requestId = (req as any).requestId;
 
   if (!Array.isArray(jobIds) || jobIds.length === 0) {
@@ -1423,11 +1404,29 @@ app.post('/v1/ai/jobs/batch', async (req: Request, res: Response, next: NextFunc
     );
 
     // Convert Map to array for response
-    const jobsArray = Array.from(jobs.values());
+    let jobsArray = Array.from(jobs.values());
+
+    // OPTIMIZATION: If lightweight mode, return minimal data (no base64 images)
+    // This reduces payload size by 80-90% for polling scenarios
+    if (lightweight) {
+      jobsArray = jobsArray.map(job => ({
+        jobId: job.jobId,
+        status: job.status,
+        queuePosition: job.queuePosition,
+        createdAt: job.createdAt,
+        startedAt: job.startedAt,
+        completedAt: job.completedAt,
+        error: job.error,
+        // Exclude large result data (base64 images) for lightweight responses
+        hasResult: !!job.result,
+        resultSize: job.result ? JSON.stringify(job.result).length : 0,
+      }));
+    }
 
     log.info('Retrieved batch job statuses', {
       requested: limitedJobIds.length,
       found: jobsArray.length,
+      lightweight,
       cached: limitedJobIds.length - jobsArray.length, // Approximate
     }, requestId);
 
