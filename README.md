@@ -1,16 +1,20 @@
-# Meowacc Backblaze Upload Service
+# Meowacc Upload Service
 
-Cloud Run service that handles file uploads and securely stores them in Backblaze B2 storage.
+Cloud Run service that handles file uploads and securely stores them in Supabase Storage with user accounts.
 
 ## Features
 
-- Accepts multipart/form-data uploads
-- Secure server-side Backblaze B2 integration
-- Automatic file naming with UUID
-- Metadata storage (timestamp, client version, tags)
-- CORS support with configurable origins
-- Health check endpoints (liveness and readiness)
-- **Industry best practices for Cloud Run:**
+- ✅ **User Accounts** - Supabase Auth integration with user profiles
+- ✅ **Supabase Storage** - Secure file storage with user-based organization
+- ✅ **Storage Quotas** - Per-user storage limits (default 10GB)
+- ✅ **File Management** - List, view, and delete user files
+- ✅ **Job Tracking** - Link AI jobs to user accounts
+- ✅ Accepts multipart/form-data uploads
+- ✅ Automatic file naming with UUID
+- ✅ Metadata storage (timestamp, client version, tags)
+- ✅ CORS support with configurable origins
+- ✅ Health check endpoints (liveness and readiness)
+- ✅ **Industry best practices for Cloud Run:**
   - Structured JSON logging with severity levels
   - Graceful shutdown handling (SIGTERM)
   - Security headers middleware
@@ -25,10 +29,11 @@ Cloud Run service that handles file uploads and securely stores them in Backblaz
 ## Prerequisites
 
 - Google Cloud SDK installed and configured
-- Backblaze B2 account with:
-  - Application Key ID
-  - Application Key
-  - Bucket ID and Name
+- Supabase project with:
+  - Supabase URL
+  - Service Role Key
+  - Storage bucket created (default: `archive`)
+  - Authentication enabled
 
 ## Setup
 
@@ -38,7 +43,33 @@ Cloud Run service that handles file uploads and securely stores them in Backblaz
 npm install
 ```
 
-### 2. Configure Environment Variables
+### 2. Set Up Supabase
+
+1. **Create a Supabase project** at https://app.supabase.com
+2. **Create a storage bucket**:
+   - Go to Storage → New bucket
+   - Name: `archive` (or your preferred name)
+   - Set as public or private based on your needs
+3. **Get your credentials**:
+   - Go to Settings → API
+   - Copy your `Project URL` (SUPABASE_URL)
+   - Copy your `service_role` key (SUPABASE_SERVICE_ROLE_KEY)
+
+### 3. Run Database Migrations
+
+Apply the database migrations to set up user accounts and file tracking:
+
+```bash
+# Using MCP (recommended)
+./supabase/run-migrations-mcp.sh
+
+# Or manually via Supabase Dashboard SQL Editor
+# Run migrations in order: 001, 002, 003
+```
+
+See [supabase/migrations/README.md](supabase/migrations/README.md) for details.
+
+### 4. Configure Environment Variables
 
 Create a `.env` file based on `.env.example`:
 
@@ -46,14 +77,10 @@ Create a `.env` file based on `.env.example`:
 cp .env.example .env
 ```
 
-Fill in your Backblaze B2 credentials:
-- `B2_KEY_ID`: Your B2 application key ID (required)
-- `B2_APP_KEY`: Your B2 application key (required)
-- `B2_BUCKET_ID`: Your B2 bucket ID (required)
-- `B2_BUCKET`: Your B2 bucket name (optional, defaults to 'meowacc-archive')
-- `B2_ENDPOINT`: B2 API endpoint URL (optional, auto-detected if not provided)
-- `B2_REGION`: B2 region (optional)
-- `B2_PUBLIC_URL`: Public URL base for uploaded files (optional)
+Fill in your Supabase credentials:
+- `SUPABASE_URL`: Your Supabase project URL (required)
+- `SUPABASE_SERVICE_ROLE_KEY`: Your service role key (required)
+- `SUPABASE_STORAGE_BUCKET`: Storage bucket name (optional, defaults to 'archive')
 - `ALLOWED_ORIGINS`: Comma-separated list of allowed CORS origins
 - `MAX_FILE_SIZE`: Maximum file size in bytes (optional, defaults to 10MB)
 - `RATE_LIMIT_WINDOW_MS`: Rate limit window in milliseconds (optional, defaults to 15 minutes)
@@ -132,7 +159,10 @@ Then configure the DNS records shown in your DNS provider. See [DEPLOYMENT.md](D
 
 ### POST /v1/archive
 
-Uploads a file to Backblaze B2.
+Uploads a file to Supabase Storage. **Requires authentication.**
+
+**Headers:**
+- `Authorization: Bearer <supabase-auth-token>` (required)
 
 **Request:**
 - Method: POST
@@ -147,12 +177,13 @@ Uploads a file to Backblaze B2.
 ```json
 {
   "success": true,
-  "fileId": "4_zbucketid_fileid",
-  "fileName": "archive/2024-01-15/uuid.png",
+  "fileId": "uuid",
+  "fileName": "image.png",
+  "filePath": "user-id/2024-01-15/timestamp-random.png",
   "fileSize": 12345,
   "contentType": "image/png",
+  "publicUrl": "https://your-project.supabase.co/storage/v1/object/public/archive/user-id/2024-01-15/file.png",
   "uploadTimestamp": "2024-01-15T10:30:00.000Z",
-  "publicUrl": "https://your-bucket-url.s3.backblazeb2.com/archive/2024-01-15/uuid.png",
   "metadata": {
     "timestamp": "2024-01-15T10:30:00.000Z",
     "client_version": "2.0.0",
@@ -161,7 +192,74 @@ Uploads a file to Backblaze B2.
 }
 ```
 
-Note: `publicUrl` is only included if `B2_PUBLIC_URL` environment variable is configured.
+### GET /v1/user/profile
+
+Get user profile information. **Requires authentication.**
+
+**Headers:**
+- `Authorization: Bearer <supabase-auth-token>` (required)
+
+**Response:**
+```json
+{
+  "id": "user-uuid",
+  "username": "username",
+  "displayName": "Display Name",
+  "avatarUrl": "https://...",
+  "storageQuotaBytes": 10737418240,
+  "storageUsedBytes": 1048576,
+  "fileCount": 5,
+  "createdAt": "2024-01-15T10:30:00.000Z",
+  "storage": {
+    "quotaBytes": 10737418240,
+    "usedBytes": 1048576,
+    "availableBytes": 10736369664,
+    "fileCount": 5,
+    "usagePercent": 0.01
+  }
+}
+```
+
+### PUT /v1/user/profile
+
+Update user profile. **Requires authentication.**
+
+**Headers:**
+- `Authorization: Bearer <supabase-auth-token>` (required)
+
+**Body:**
+```json
+{
+  "username": "newusername",
+  "displayName": "New Display Name",
+  "avatarUrl": "https://..."
+}
+```
+
+### GET /v1/user/files
+
+List user's files. **Requires authentication.**
+
+**Headers:**
+- `Authorization: Bearer <supabase-auth-token>` (required)
+
+**Query Parameters:**
+- `limit` (optional, default: 50)
+- `offset` (optional, default: 0)
+
+### GET /v1/user/storage
+
+Get storage quota information. **Requires authentication.**
+
+**Headers:**
+- `Authorization: Bearer <supabase-auth-token>` (required)
+
+### DELETE /v1/user/files/:fileId
+
+Delete a file. **Requires authentication.**
+
+**Headers:**
+- `Authorization: Bearer <supabase-auth-token>` (required)
 
 ### GET /health
 
@@ -212,18 +310,34 @@ The service returns appropriate HTTP status codes:
 
 ## File Organization
 
-Files are stored in B2 with the following structure:
+Files are stored in Supabase Storage with the following structure:
 ```
 archive/
-  YYYY-MM-DD/
-    {uuid}.{extension}
+  {userId}/
+    YYYY-MM-DD/
+      {timestamp}-{random}.{extension}
 ```
 
-This helps organize files by date and ensures unique file names.
+This organizes files by user and date, ensuring unique file names and easy access control.
+
+## Authentication
+
+All file operations require authentication via Supabase Auth. Users must:
+
+1. Sign up/login through Supabase Auth
+2. Include the access token in the `Authorization` header:
+   ```
+   Authorization: Bearer <supabase-access-token>
+   ```
+
+See [SUPABASE_STORAGE_MIGRATION.md](SUPABASE_STORAGE_MIGRATION.md) for frontend integration examples.
 
 ## Security Considerations
 
-- Environment variables store sensitive B2 credentials
+- Environment variables store sensitive Supabase credentials
+- Service role key should be kept secret (never expose to frontend)
+- Use Supabase Auth for user authentication
+- Row Level Security (RLS) policies protect user data
 - CORS is configured to restrict origins
 - File size is limited to 10MB by default (configurable)
 - Rate limiting protects against abuse
@@ -248,68 +362,45 @@ This service implements industry-standard best practices for Cloud Run:
 9. **Resource Optimization**: Efficient Docker image with minimal layers
 10. **Observability**: Comprehensive logging for debugging and monitoring
 
-## Workers
+## Job Processing
 
-This service uses RabbitMQ for job queuing and Redis for job status tracking. Workers process jobs from RabbitMQ queues using distributed locking for reliability.
+This service uses **Supabase Edge Functions** for automatic job processing. Jobs are automatically processed when queued - no separate worker services needed!
 
-### Worker Examples
+### How It Works
 
-See the `examples/` directory for complete worker implementations:
+1. **Job Submission**: Client submits job via API endpoint
+2. **Job Queued**: Job is inserted into Supabase `job_queue` table
+3. **Automatic Processing**: Supabase Edge Function is triggered via database webhook
+4. **Job Completed**: Edge Function processes job and updates status
+5. **Status Available**: Client polls for job status
 
-- **`examples/worker-example.ts`** - Full-featured worker with error handling
-- **`examples/worker-simple.ts`** - Minimal implementation
+### Edge Functions
 
-### Quick Worker Setup
+Jobs are processed by Supabase Edge Functions:
+- **`process-analyze-job`** - Processes image analysis jobs
+- **`process-generate-job`** - Processes image generation jobs
 
-```typescript
-import { rabbitMQ, JobMessage } from './src/services/rabbitmq.js';
-import { jobStatus } from './src/services/jobStatus.js';
-import * as amqp from 'amqplib';
+See [EDGE_FUNCTIONS_MIGRATION.md](EDGE_FUNCTIONS_MIGRATION.md) for setup and configuration.
 
-async function handleMessage(
-  message: JobMessage,
-  rawMessage: amqp.ConsumeMessage
-): Promise<void> {
-  const { jobId } = message;
+### Features
 
-  // Use processWithLock() for reliable processing
-  await jobStatus.processWithLock(jobId, async (job) => {
-    // Process your job here
-    const result = await processJob(message);
-    
-    // Update status
-    await jobStatus.setStatus(jobId, 'completed', result);
-  });
-}
-
-// Start worker
-await rabbitMQ.connect();
-await rabbitMQ.consume('ai.analyze', handleMessage, {
-  prefetch: 2,
-  maxRetries: 3,
-});
-```
-
-### Worker Features
-
-- **Distributed Locking**: Prevents duplicate processing across multiple workers
-- **Automatic Status Management**: Status is automatically set to 'processing' and 'failed'
-- **Direct Redis Updates**: No HTTP calls needed, faster and more scalable
-- **Error Handling**: Automatic retry logic and dead-letter queue support
-
-See [WORKFLOW_IMPROVEMENTS.md](WORKFLOW_IMPROVEMENTS.md) for detailed documentation and [examples/README.md](examples/README.md) for worker examples.
+- **Automatic Processing**: No workers to manage or scale
+- **Event-Driven**: Functions triggered automatically when jobs are queued
+- **Auto-Scaling**: Edge Functions scale automatically based on load
+- **Error Handling**: Automatic retry logic built into Edge Functions
+- **Cost Effective**: Pay per invocation, no infrastructure costs
 
 ## Monitoring
 
 You can monitor the service using:
 - Cloud Run logs: `gcloud run services logs read meowacc-uploader`
 - Cloud Monitoring dashboard in Google Cloud Console
-- Metrics endpoint: `GET /metrics` - Returns RabbitMQ and Redis metrics
+- Metrics endpoint: `GET /metrics` - Returns Supabase queue and database metrics
 
 ## Troubleshooting
 
 1. **Upload fails**: Check B2 credentials and bucket permissions
 2. **CORS errors**: Verify `ALLOWED_ORIGINS` includes your frontend domain
 3. **Timeout errors**: Increase Cloud Run timeout or optimize file processing
-4. **Worker issues**: Check RabbitMQ and Redis connectivity, see [WORKFLOW_IMPROVEMENTS.md](WORKFLOW_IMPROVEMENTS.md)
+4. **Job processing issues**: Check Supabase Edge Functions logs and database webhooks, see [EDGE_FUNCTIONS_MIGRATION.md](EDGE_FUNCTIONS_MIGRATION.md)
 

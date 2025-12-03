@@ -56,6 +56,9 @@ steps:
       - '--port=8080'
       # Health check configuration
       - '--health-check-path=/health'
+      # Use Cloud Run secrets for B2 credentials (if they exist)
+      # These should be set up using setup-secrets.sh before deploying
+      - '--update-secrets=B2_KEY_ID=b2-key-id:latest,B2_APP_KEY=b2-app-key:latest,B2_BUCKET_ID=b2-bucket-id:latest'
       # Revision annotations for better tracking
       - '--revision-annotations=commit-sha=$SHORT_SHA,commit-branch=$BRANCH_NAME'
     waitFor: ['push-sha-tag', 'push-latest-tag']

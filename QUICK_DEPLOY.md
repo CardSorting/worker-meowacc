@@ -3,11 +3,20 @@
 ## Pre-Flight Checklist
 
 - [ ] Billing enabled on GCP project
-- [ ] Required APIs enabled (Cloud Build, Cloud Run, Container Registry)
+- [ ] Required APIs enabled (Cloud Build, Cloud Run, Container Registry, Secret Manager)
 - [ ] IAM permissions granted
-- [ ] Environment variables set (see below)
+- [ ] B2 credentials configured (see below)
 
-## Required Environment Variables
+## Configure B2 Credentials
+
+### Option 1: Use Cloud Run Secrets (Recommended) ⭐
+
+```bash
+# Interactive setup
+./setup-secrets.sh
+```
+
+### Option 2: Use Environment Variables (Legacy)
 
 ```bash
 export GCP_PROJECT_ID=your-project-id
@@ -22,6 +31,8 @@ export ALLOWED_ORIGINS=https://meowacc.com,https://www.meowacc.com
 ## Deploy
 
 ```bash
+# If using secrets, deploy.sh will automatically detect and use them
+# If using environment variables, ensure they're exported first
 ./deploy.sh
 ```
 

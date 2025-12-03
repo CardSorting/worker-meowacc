@@ -2,7 +2,7 @@
 
 The deployment failed because required Backblaze B2 credentials were not set. Follow these steps to deploy with credentials.
 
-## Required Environment Variables
+## Required B2 Credentials
 
 You need to set these before deploying:
 
@@ -13,7 +13,59 @@ You need to set these before deploying:
 - `B2_PUBLIC_URL` - Public URL for your B2 bucket (optional)
 - `ALLOWED_ORIGINS` - Comma-separated list of allowed CORS origins (optional)
 
-## Option 1: Deploy with Environment Variables
+## Option 1: Use Cloud Run Secrets (Recommended for Production) ⭐
+
+**This is the recommended approach** for production deployments. Secrets are stored securely in Google Cloud Secret Manager and automatically mounted as environment variables.
+
+### Quick Setup
+
+```bash
+# Run the setup script (interactive)
+./setup-secrets.sh
+```
+
+This will:
+1. Create secrets in Secret Manager
+2. Grant Cloud Run service account access
+3. Provide instructions for deployment
+
+### Manual Setup
+
+```bash
+# Create secrets
+echo -n "your-b2-key-id" | gcloud secrets create b2-key-id --data-file=-
+echo -n "your-b2-application-key" | gcloud secrets create b2-app-key --data-file=-
+echo -n "your-b2-bucket-id" | gcloud secrets create b2-bucket-id --data-file=-
+
+# Get your project number
+PROJECT_NUMBER=$(gcloud projects describe $(gcloud config get-value project) --format='value(projectNumber)')
+
+# Grant Cloud Run access to secrets
+gcloud secrets add-iam-policy-binding b2-key-id \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/secretmanager.secretAccessor"
+
+gcloud secrets add-iam-policy-binding b2-app-key \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/secretmanager.secretAccessor"
+
+gcloud secrets add-iam-policy-binding b2-bucket-id \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/secretmanager.secretAccessor"
+
+# Deploy (deploy.sh will automatically detect and use secrets)
+./deploy.sh
+```
+
+### Benefits of Using Secrets
+
+- ✅ **Secure**: Credentials stored in Secret Manager, not in environment variables
+- ✅ **Automatic**: `deploy.sh` automatically detects and uses secrets if they exist
+- ✅ **Versioned**: Secret Manager tracks versions of your secrets
+- ✅ **Auditable**: Access to secrets is logged and auditable
+- ✅ **Rotatable**: Easy to rotate secrets without redeploying
+
+## Option 2: Deploy with Environment Variables (Legacy)
 
 ```bash
 cd /Users/bozoegg/Desktop/meowacc
@@ -33,7 +85,7 @@ export ALLOWED_ORIGINS=https://meowacc.com,https://www.meowacc.com
 ./deploy.sh
 ```
 
-## Option 2: Deploy and Set Environment Variables Separately
+## Option 3: Deploy and Set Environment Variables Separately
 
 If you've already built the image, you can update the service with environment variables:
 
@@ -54,41 +106,10 @@ gcloud run services update meowacc-uploader \
   --update-env-vars B2_BUCKET_ID=$B2_BUCKET_ID \
   --update-env-vars B2_BUCKET=$B2_BUCKET \
   --update-env-vars REDACTED_SECRET$B2_PUBLIC_URL \
-  --update-env-vars ALLOWED_ORIGINS=$ALLOWED_ORIGINS \
-  --project=eggplays
+  --update-env-vars ALLOWED_ORIGINS=$ALLOWED_ORIGINS
 ```
 
-## Option 3: Use Cloud Run Secrets (Recommended for Production)
-
-For better security, use Google Cloud Secret Manager:
-
-```bash
-# Create secrets
-echo -n "your-b2-key-id" | gcloud secrets create b2-key-id --data-file=-
-echo -n "your-b2-application-key" | gcloud secrets create b2-app-key --data-file=-
-echo -n "your-b2-bucket-id" | gcloud secrets create b2-bucket-id --data-file=-
-
-# Grant Cloud Run access to secrets
-gcloud secrets add-iam-policy-binding b2-key-id \
-  --member="serviceAccount:PROJECT_NUMBER-compute@developer.gserviceaccount.com" \
-  --role="roles/secretmanager.secretAccessor"
-
-gcloud secrets add-iam-policy-binding b2-app-key \
-  --member="serviceAccount:PROJECT_NUMBER-compute@developer.gserviceaccount.com" \
-  --role="roles/secretmanager.secretAccessor"
-
-gcloud secrets add-iam-policy-binding b2-bucket-id \
-  --member="serviceAccount:PROJECT_NUMBER-compute@developer.gserviceaccount.com" \
-  --role="roles/secretmanager.secretAccessor"
-
-# Deploy with secrets
-gcloud run deploy meowacc-uploader \
-  --image gcr.io/eggplays/meowacc-uploader:latest \
-  --region=us-central1 \
-  --update-secrets B2_KEY_ID=b2-key-id:latest,B2_APP_KEY=b2-app-key:latest,B2_BUCKET_ID=b2-bucket-id:latest \
-  --update-env-vars B2_BUCKET=meowacc-archive \
-  --project=eggplays
-```
+**Note**: Using environment variables is less secure than secrets. Consider migrating to secrets for production.
 
 ## Verify Deployment
 
@@ -109,10 +130,32 @@ curl $SERVICE_URL/health
 curl $SERVICE_URL/ready
 ```
 
+## Using the Helper Scripts
+
+### setup-secrets.sh
+Interactive script to set up Cloud Run secrets:
+```bash
+./setup-secrets.sh
+```
+
+### set-credentials.sh
+Interactive script to update existing service with credentials (uses secrets):
+```bash
+./set-credentials.sh
+```
+
+### deploy.sh
+Automatically detects and uses secrets if they exist, falls back to environment variables:
+```bash
+./deploy.sh
+```
+
 ## Current Status
 
 ✅ **Docker image built successfully** - `gcr.io/eggplays/meowacc-uploader:latest`
 ❌ **Service deployment failed** - Missing required B2 credentials
 
 The image is ready to deploy once you provide the B2 credentials using one of the methods above.
+
+**Recommended**: Use `./setup-secrets.sh` to set up secrets, then `./deploy.sh` to deploy.
 

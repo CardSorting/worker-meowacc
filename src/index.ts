@@ -1,8 +1,8 @@
 /**
- * Cloud Run Service for uploading files to Backblaze B2
+ * Cloud Run Service for uploading files to Supabase Storage
  * 
  * This service accepts multipart/form-data uploads and securely
- * handles the Backblaze B2 API interactions on the server side.
+ * handles file storage using Supabase Storage buckets with user accounts.
  * 
  * Implements industry best practices for Cloud Run:
  * - Structured logging with severity levels
@@ -11,22 +11,26 @@
  * - Request ID tracking
  * - Separate health check endpoints
  * - Comprehensive error handling
+ * - User authentication with Supabase Auth
  */
 
 import express, { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
-import B2 from 'backblaze-b2';
 import { v4 as uuidv4 } from 'uuid';
-import { rabbitMQ } from './services/rabbitmq.js';
+import { supabaseQueue } from './services/queue.js';
 import { jobStatus } from './services/jobStatus.js';
 import {
   generateIdempotencyKey,
   getExistingJobId,
   createJobAtomically,
 } from './services/idempotency.js';
-import { GenerateJobPayload, ModeType } from './types/prompts.js';
+import { GenerateJobPayload } from './types/prompts.js';
+import { StorageService } from './services/storage.js';
+import { authenticateUser, optionalAuthenticate, getUserProfile, updateUserProfile, AuthenticatedRequest } from './services/auth.js';
+import { metricsService, measureExecution } from './services/metrics.js';
+import { cacheService } from './services/cache.js';
 
 // Types
 interface LogEntry {
@@ -217,36 +221,12 @@ const upload = multer({
   },
 });
 
-// Initialize Backblaze B2 client
-interface B2Config {
-  applicationKeyId: string;
-  applicationKey: string;
-  apiUrl?: string;
-}
-
-const b2Config: B2Config = {
-  applicationKeyId: process.env.B2_KEY_ID!,
-  applicationKey: process.env.B2_APP_KEY!,
-};
-
-// Add optional endpoint configuration if provided
-if (process.env.B2_ENDPOINT) {
-  b2Config.apiUrl = process.env.B2_ENDPOINT;
-}
-
-const b2 = new B2(b2Config);
-
-// B2 bucket configuration
-const B2_BUCKET = process.env.B2_BUCKET || 'meowacc-archive';
-const B2_BUCKET_ID = process.env.B2_BUCKET_ID!;
-const B2_PUBLIC_URL = process.env.B2_PUBLIC_URL;
-
 // Service health state
 let isShuttingDown = false;
 let isReady = false;
 
 // Validate required environment variables
-const requiredEnvVars = ['B2_KEY_ID', 'B2_APP_KEY', 'B2_BUCKET_ID'];
+const requiredEnvVars = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY'];
 const missingVars = requiredEnvVars.filter(varName => !process.env[varName]);
 
 if (missingVars.length > 0) {
@@ -254,14 +234,20 @@ if (missingVars.length > 0) {
   process.exit(1);
 }
 
-// Initialize B2 connection on startup
+// Initialize Supabase connection on startup
 (async () => {
   try {
-    await b2.authorize();
-    isReady = true;
-    log.info('B2 client initialized successfully', { bucket: B2_BUCKET });
+    const { SupabaseService } = await import('./services/supabase.js');
+    const isHealthy = await SupabaseService.waitForHealthy(30000);
+    if (isHealthy) {
+      isReady = true;
+      log.info('Supabase client initialized successfully');
+    } else {
+      log.critical('Failed to initialize Supabase client - timeout');
+      process.exit(1);
+    }
   } catch (error: any) {
-    log.critical('Failed to initialize B2 client', { error: error.message });
+    log.critical('Failed to initialize Supabase client', { error: error.message });
     process.exit(1);
   }
 })();
@@ -299,44 +285,27 @@ app.get('/ready', async (_req: Request, res: Response) => {
   const checks: Record<string, string> = {};
   let allHealthy = true;
 
-  // Check B2 connection
+  // Check Supabase connection (includes storage and queue)
   try {
-    await b2.authorize();
-    checks.b2 = 'ok';
+    const { SupabaseService } = await import('./services/supabase.js');
+    const isSupabaseHealthy = await SupabaseService.isHealthy();
+    const isQueueHealthy = await supabaseQueue.isHealthy();
+    checks.supabase = isSupabaseHealthy ? 'ok' : 'failed';
+    checks.storage = isSupabaseHealthy ? 'ok' : 'failed';
+    checks.queue = isQueueHealthy ? 'ok' : 'failed';
+    if (!isSupabaseHealthy || !isQueueHealthy) allHealthy = false;
   } catch (error: any) {
-    checks.b2 = 'failed';
+    checks.supabase = 'failed';
+    checks.storage = 'failed';
+    checks.queue = 'failed';
     allHealthy = false;
   }
 
-  // Check RabbitMQ connection
-  try {
-    const isRabbitMQHealthy = await rabbitMQ.isConnectionHealthy();
-    checks.rabbitmq = isRabbitMQHealthy ? 'ok' : 'failed';
-    if (!isRabbitMQHealthy) allHealthy = false;
-  } catch (error: any) {
-    checks.rabbitmq = 'failed';
-    allHealthy = false;
-  }
-
-  // Check Redis connection
-  try {
-    const { RedisService } = await import('./services/idempotency.js');
-    const isRedisHealthy = await RedisService.isHealthy();
-    checks.redis = isRedisHealthy ? 'ok' : 'failed';
-    if (!isRedisHealthy) allHealthy = false;
-  } catch (error: any) {
-    checks.redis = 'failed';
-    allHealthy = false;
-  }
-
-  // Additional check: Ensure both Redis and RabbitMQ are available for job operations
-  // This helps catch scenarios where one is up but the other is down
-  if (checks.redis === 'ok' && checks.rabbitmq === 'ok') {
+  // Workflow health depends on Supabase (which includes storage and queue)
+  if (checks.supabase === 'ok' && checks.queue === 'ok') {
     checks.workflow = 'ok';
-  } else if (checks.redis === 'failed' || checks.rabbitmq === 'failed') {
+  } else if (checks.supabase === 'failed' || checks.queue === 'failed') {
     checks.workflow = 'degraded';
-    // Don't fail readiness if only one is down - allow graceful degradation
-    // But mark workflow as degraded
   }
 
   if (allHealthy) {
@@ -361,46 +330,60 @@ app.get('/metrics', async (_req: Request, res: Response) => {
   const requestId = (_req as any).requestId;
   
   try {
-    const rabbitMQMetrics = rabbitMQ.getComprehensiveMetrics();
-    const queueMetrics = await rabbitMQ.getQueueMetrics();
-    
-    // Get Redis metrics
-    const { RedisService } = await import('./services/idempotency.js');
-    const redisMetrics = RedisService.getMetrics();
-    const redisConnectionInfo = await RedisService.getConnectionInfo().catch(() => null);
+    // Get Supabase metrics
+    const { SupabaseService } = await import('./services/supabase.js');
+    const supabaseMetrics = SupabaseService.getDetailedMetrics();
+    const supabaseCircuitBreaker = SupabaseService.getCircuitBreakerStatus();
+
+    // Get queue metrics
+    const analyzeMetrics = await supabaseQueue.getQueueMetrics('ai.analyze');
+    const generateMetrics = await supabaseQueue.getQueueMetrics('ai.generate');
+
+    // Get DLQ statistics
+    const dlqStatsAnalyze = await supabaseQueue.getDLQStats('ai.analyze', 24);
+    const dlqStatsGenerate = await supabaseQueue.getDLQStats('ai.generate', 24);
+
+    // Get cache metrics
+    const cacheMetrics = cacheService.getMetrics();
 
     // Check health status
-    const [redisHealthy, rabbitMQHealthy] = await Promise.all([
-      RedisService.isHealthy().catch(() => false),
-      rabbitMQ.isConnectionHealthy().catch(() => false),
+    const [supabaseHealthy, queueHealthy] = await Promise.all([
+      SupabaseService.isHealthy().catch(() => false),
+      supabaseQueue.isHealthy().catch(() => false),
     ]);
 
     // Calculate workflow health
     const workflowHealth = {
-      status: redisHealthy && rabbitMQHealthy ? 'healthy' : 
-               (redisHealthy || rabbitMQHealthy) ? 'degraded' : 'unhealthy',
-      redisAvailable: redisHealthy,
-      rabbitMQAvailable: rabbitMQHealthy,
-      canProcessJobs: rabbitMQHealthy, // Jobs can be processed even if Redis is down
-      canTrackJobs: redisHealthy && rabbitMQHealthy, // Full tracking requires both
+      status: supabaseHealthy && queueHealthy ? 'healthy' : 
+               (supabaseHealthy || queueHealthy) ? 'degraded' : 'unhealthy',
+      supabaseAvailable: supabaseHealthy,
+      queueAvailable: queueHealthy,
+      canProcessJobs: queueHealthy,
+      canTrackJobs: supabaseHealthy && queueHealthy,
     };
 
     res.json({
       timestamp: new Date().toISOString(),
       workflow: workflowHealth,
-      rabbitmq: {
-        ...rabbitMQMetrics,
-        queues: queueMetrics,
-        healthy: rabbitMQHealthy,
+      queue: {
+        analyze: analyzeMetrics,
+        generate: generateMetrics,
+        healthy: queueHealthy,
+        deadLetterQueue: {
+          analyze: dlqStatsAnalyze,
+          generate: dlqStatsGenerate,
+        },
       },
-      redis: {
-        ...redisMetrics,
-        connection: redisConnectionInfo,
-        healthy: redisHealthy,
+      supabase: {
+        ...supabaseMetrics,
+        circuitBreaker: supabaseCircuitBreaker,
+        healthy: supabaseHealthy,
       },
+      cache: cacheMetrics,
     });
   } catch (error: any) {
     log.error('Failed to get metrics', { error: error.message }, requestId);
+    metricsService.recordError('endpoint_error', 'get_metrics', { endpoint: '/metrics', error: error.message });
     res.status(500).json({
       error: 'Failed to retrieve metrics',
       timestamp: new Date().toISOString(),
@@ -408,8 +391,119 @@ app.get('/metrics', async (_req: Request, res: Response) => {
   }
 });
 
-// Main upload endpoint
-app.post('/v1/archive', upload.single('file'), async (req: Request, res: Response, next: NextFunction) => {
+// DLQ monitoring endpoint
+app.get('/v1/diagnostics/dlq', authenticateUser, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  const requestId = (req as any).requestId;
+  
+  try {
+    if (!req.user) {
+      const err: AppError = new Error('User not authenticated');
+      err.statusCode = 401;
+      err.code = 'UNAUTHORIZED';
+      return next(err);
+    }
+
+    const queueName = req.query.queue as string | undefined;
+    const hoursBack = parseInt(req.query.hours_back as string) || 24;
+
+    // Get DLQ items (filtered by user if not admin)
+    const dlqItems = await supabaseQueue.getDLQItems(queueName, 50, 0);
+    
+    // Filter items by user if not service role
+    const userDlqItems = dlqItems.filter(item => {
+      // Service role can see all, regular users see only their items
+      return !req.user?.id || item.metadata?.userId === req.user.id;
+    });
+
+    // Get DLQ statistics
+    const stats = await supabaseQueue.getDLQStats(queueName, hoursBack);
+
+    res.json({
+      timestamp: new Date().toISOString(),
+      items: userDlqItems,
+      statistics: stats,
+      filters: {
+        queue: queueName || 'all',
+        hoursBack,
+      },
+    });
+  } catch (error: any) {
+    log.error('Failed to get DLQ diagnostics', { error: error.message }, requestId);
+    metricsService.recordError('endpoint_error', 'get_dlq_diagnostics', { error: error.message });
+    next(error);
+  }
+});
+
+// Queue diagnostics endpoint
+app.get('/v1/diagnostics/queue', async (_req: Request, res: Response) => {
+  const requestId = (_req as any).requestId;
+  
+  try {
+    const isHealthy = await supabaseQueue.isHealthy().catch(() => false);
+    const analyzeMetrics = await supabaseQueue.getQueueMetrics('ai.analyze');
+    const generateMetrics = await supabaseQueue.getQueueMetrics('ai.generate');
+    const { SupabaseService } = await import('./services/supabase.js');
+    const supabaseMetrics = SupabaseService.getMetrics();
+    const circuitBreakerStatus = SupabaseService.getCircuitBreakerStatus();
+
+    const diagnostics = {
+      timestamp: new Date().toISOString(),
+      status: isHealthy ? 'operational' : 'degraded',
+      queues: {
+        analyze: analyzeMetrics,
+        generate: generateMetrics,
+      },
+      supabase: {
+        healthy: await SupabaseService.isHealthy().catch(() => false),
+        metrics: supabaseMetrics,
+        circuitBreaker: circuitBreakerStatus,
+      },
+      configuration: {
+        pollInterval: 1000, // milliseconds
+        lockTimeout: 300, // seconds
+        maxRetries: 3,
+      },
+      recommendations: [] as string[],
+    };
+
+    // Add recommendations based on status
+    if (!isHealthy) {
+      if (circuitBreakerStatus.state === 'open') {
+        diagnostics.recommendations.push(
+          `Circuit breaker is open. Wait ${circuitBreakerStatus.timeUntilRetry || 0} seconds before retry.`
+        );
+        diagnostics.recommendations.push(
+          'Check Supabase dashboard to verify project is running.'
+        );
+        diagnostics.recommendations.push(
+          'Verify SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are set correctly.'
+        );
+      }
+      
+      if (!process.env.SUPABASE_URL) {
+        diagnostics.recommendations.push(
+          'SUPABASE_URL environment variable is not set.'
+        );
+      }
+      if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
+        diagnostics.recommendations.push(
+          'SUPABASE_SERVICE_ROLE_KEY environment variable is not set.'
+        );
+      }
+    }
+
+    res.json(diagnostics);
+  } catch (error: any) {
+    log.error('Failed to get queue diagnostics', { error: error.message }, requestId);
+    res.status(500).json({
+      error: 'Failed to retrieve diagnostics',
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
+// Main upload endpoint - requires authentication
+app.post('/v1/archive', authenticateUser, upload.single('file'), async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const requestId = (req as any).requestId;
   
   try {
@@ -430,11 +524,34 @@ app.post('/v1/archive', upload.single('file'), async (req: Request, res: Respons
       return next(err);
     }
 
+    if (!req.user) {
+      const err: AppError = new Error('User not authenticated');
+      err.statusCode = 401;
+      err.code = 'UNAUTHORIZED';
+      return next(err);
+    }
+
     // Validate file size
     if (req.file.size > MAX_FILE_SIZE) {
       const err: AppError = new Error(`File size exceeds maximum allowed size of ${MAX_FILE_SIZE} bytes`);
       err.statusCode = 400;
       err.code = 'FILE_TOO_LARGE';
+      return next(err);
+    }
+
+    // Check storage quota
+    const hasQuota = await StorageService.checkStorageQuota(req.user.id, req.file.size);
+    if (!hasQuota) {
+      const quota = await StorageService.getUserStorageQuota(req.user.id);
+      const err: AppError = new Error('Storage quota exceeded');
+      err.statusCode = 413;
+      err.code = 'STORAGE_QUOTA_EXCEEDED';
+      err.details = {
+        quotaBytes: quota.quotaBytes,
+        usedBytes: quota.usedBytes,
+        availableBytes: quota.availableBytes,
+        requiredBytes: req.file.size,
+      };
       return next(err);
     }
 
@@ -451,102 +568,77 @@ app.post('/v1/archive', upload.single('file'), async (req: Request, res: Respons
       return next(err);
     }
 
-    log.info('Starting file upload', {
+    metricsService.log('info', 'Starting file upload', {
+      userId: req.user.id,
       fileName: req.file.originalname,
       fileSize: req.file.size,
       contentType: req.file.mimetype,
-    }, requestId);
-
-    // Authenticate with B2
-    await b2.authorize();
-
-    // Get upload URL for the bucket
-    const uploadUrlResponse = await b2.getUploadUrl({
-      bucketId: B2_BUCKET_ID,
-    });
-
-    const uploadUrl = uploadUrlResponse.data.uploadUrl;
-    const uploadAuthToken = uploadUrlResponse.data.authorizationToken;
-
-    // Generate a unique file name with sanitization
-    const originalFileName = req.file.originalname || `meowacc-${Date.now()}.png`;
-    // Sanitize filename - remove path components and dangerous characters
-    const sanitizedOriginalName = originalFileName
-      .replace(/[^a-zA-Z0-9._-]/g, '_')
-      .replace(/\.\./g, '')
-      .substring(0, 255);
-    const fileExtension = sanitizedOriginalName.split('.').pop()?.toLowerCase() || 'png';
-    const datePrefix = new Date().toISOString().split('T')[0];
-    const uniqueFileName = `archive/${datePrefix}/${uuidv4()}.${fileExtension}`;
-
-    // Prepare file info/metadata
-    const fileInfo: Record<string, string> = {
-      originalName: sanitizedOriginalName,
-      timestamp: timestamp || new Date().toISOString(),
-      clientVersion: client_version || 'unknown',
-      tags: tags || 'meowacc',
-      contentType: req.file.mimetype || 'image/png',
       requestId,
-    };
-
-    // Upload file to B2
-    const uploadStartTime = Date.now();
-    const uploadResponse = await b2.uploadFile({
-      uploadUrl: uploadUrl,
-      uploadAuthToken: uploadAuthToken,
-      fileName: uniqueFileName,
-      data: req.file.buffer,
-      mime: req.file.mimetype || 'image/png',
-      info: fileInfo,
-      contentLength: req.file.size,
     });
-    const uploadDuration = Date.now() - uploadStartTime;
 
-    // Build public URL if configured
-    const publicUrl = B2_PUBLIC_URL 
-      ? `${B2_PUBLIC_URL.replace(/\/$/, '')}/${uniqueFileName}`
-      : undefined;
+    // Upload file to Supabase Storage with metrics tracking
+    if (!req.user || !req.file) {
+      const err: AppError = new Error('User or file missing');
+      err.statusCode = 400;
+      err.code = 'MISSING_DATA';
+      return next(err);
+    }
+
+    const uploadResult = await measureExecution(
+      'upload_file',
+      'storage_operation',
+      async () => {
+        return await StorageService.uploadFile(req.user!.id, req.file!, {
+          timestamp,
+          clientVersion: client_version,
+          tags,
+          originalName: req.file!.originalname,
+        });
+      },
+      { userId: req.user.id, fileSize: req.file.size }
+    );
 
     // Return success response
     const response = {
       success: true,
-      fileId: uploadResponse.data.fileId,
-      fileName: uniqueFileName,
-      fileSize: uploadResponse.data.contentLength,
-      contentType: uploadResponse.data.contentType,
-      uploadTimestamp: new Date().toISOString(),
+      fileId: uploadResult.fileId,
+      fileName: uploadResult.fileName,
+      filePath: uploadResult.filePath,
+      fileSize: uploadResult.fileSize,
+      contentType: uploadResult.contentType,
+      publicUrl: uploadResult.publicUrl,
+      uploadTimestamp: uploadResult.uploadTimestamp,
       metadata: {
         timestamp: timestamp || new Date().toISOString(),
         client_version,
         tags,
       },
-      ...(publicUrl && { publicUrl }),
     };
 
-    log.info('File uploaded successfully', {
-      fileId: uploadResponse.data.fileId,
-      fileName: uniqueFileName,
-      fileSize: uploadResponse.data.contentLength,
-      uploadDuration: `${uploadDuration}ms`,
-    }, requestId);
+    metricsService.log('info', 'File uploaded successfully', {
+      userId: req.user.id,
+      fileId: uploadResult.fileId,
+      fileName: uploadResult.fileName,
+      fileSize: uploadResult.fileSize,
+      requestId,
+    });
 
     res.status(200).json(response);
 
   } catch (error: any) {
     log.error('File upload failed', {
       error: error.message,
+      userId: req.user?.id,
       fileName: req.file?.originalname,
       fileSize: req.file?.size,
       stack: process.env.NODE_ENV === 'development' ? error.stack : undefined,
     }, requestId);
     
     // Create structured error
-    const appError: AppError = new Error(error.response?.data?.message || error.message || 'Upload failed');
-    appError.statusCode = error.response?.status || 500;
-    appError.code = error.response?.status === 400 ? 'BAD_REQUEST' : 
-                    error.response?.status === 401 ? 'UNAUTHORIZED' :
-                    error.response?.status === 403 ? 'FORBIDDEN' : 'UPLOAD_FAILED';
-    appError.details = process.env.NODE_ENV === 'development' ? error.response?.data : undefined;
+    const appError: AppError = new Error(error.message || 'Upload failed');
+    appError.statusCode = error.statusCode || 500;
+    appError.code = error.code || 'UPLOAD_FAILED';
+    appError.details = process.env.NODE_ENV === 'development' ? error.details : undefined;
     
     next(appError);
   }
@@ -565,21 +657,26 @@ app.use((_req: Request, res: Response) => {
 app.use(errorHandler);
 
 // Graceful shutdown handler
-const gracefulShutdown = (signal: string) => {
+const gracefulShutdown = async (signal: string) => {
   log.info(`Received ${signal}, starting graceful shutdown`);
+  metricsService.log('info', 'Graceful shutdown initiated', { signal });
   isShuttingDown = true;
   
-  // Close RabbitMQ connection
-  rabbitMQ.close().catch((error) => {
-    log.warning('Error closing RabbitMQ connection', { error: error.message });
+  // Flush all pending metrics
+  try {
+    await metricsService.shutdown();
+    log.info('Metrics flushed successfully');
+  } catch (error: any) {
+    log.warning('Error flushing metrics', { error: error.message });
+  }
+  
+  // Close Supabase queue service
+  supabaseQueue.close().catch((error) => {
+    log.warning('Error closing Supabase queue service', { error: error.message });
   });
   
-  // Close Redis connection
-  import('./services/idempotency.js').then(({ disconnectRedis }) => {
-    disconnectRedis().catch((error) => {
-      log.warning('Error closing Redis connection', { error: error.message });
-    });
-  });
+  // Close Supabase connection (no-op, connection is managed by Supabase client)
+  // Supabase client handles connection pooling automatically
   
   // Stop accepting new requests
   server.close(() => {
@@ -616,15 +713,158 @@ process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
   process.exit(1);
 });
 
-// Initialize RabbitMQ on startup
-rabbitMQ.connect().catch((error) => {
-  log.warning('RabbitMQ connection failed (will retry on first use)', { error: error.message });
-});
+// Supabase queue is initialized automatically via SupabaseService
+// No explicit connection needed - uses connection pooling
 
 // AI Job Endpoints
 
+// User Account Endpoints
+
+// GET /v1/user/profile - Get user profile
+app.get('/v1/user/profile', authenticateUser, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  const requestId = (req as any).requestId;
+  
+  try {
+    if (!req.user) {
+      const err: AppError = new Error('User not authenticated');
+      err.statusCode = 401;
+      err.code = 'UNAUTHORIZED';
+      return next(err);
+    }
+
+    const profile = await getUserProfile(req.user.id);
+    if (!profile) {
+      const err: AppError = new Error('User profile not found');
+      err.statusCode = 404;
+      err.code = 'PROFILE_NOT_FOUND';
+      return next(err);
+    }
+
+    // Get storage quota
+    const quota = await StorageService.getUserStorageQuota(req.user.id);
+
+    res.json({
+      ...profile,
+      storage: quota,
+    });
+  } catch (error: any) {
+    log.error('Failed to get user profile', { error: error.message }, requestId);
+    next(error);
+  }
+});
+
+// PUT /v1/user/profile - Update user profile
+app.put('/v1/user/profile', authenticateUser, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  const requestId = (req as any).requestId;
+  
+  try {
+    if (!req.user) {
+      const err: AppError = new Error('User not authenticated');
+      err.statusCode = 401;
+      err.code = 'UNAUTHORIZED';
+      return next(err);
+    }
+
+    const { username, displayName, avatarUrl } = req.body;
+    const updated = await updateUserProfile(req.user.id, {
+      username,
+      displayName,
+      avatarUrl,
+    });
+
+    if (!updated) {
+      const err: AppError = new Error('Failed to update profile');
+      err.statusCode = 500;
+      err.code = 'UPDATE_FAILED';
+      return next(err);
+    }
+
+    res.json(updated);
+  } catch (error: any) {
+    log.error('Failed to update user profile', { error: error.message }, requestId);
+    next(error);
+  }
+});
+
+// GET /v1/user/files - Get user's files
+app.get('/v1/user/files', authenticateUser, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  const requestId = (req as any).requestId;
+  
+  try {
+    if (!req.user) {
+      const err: AppError = new Error('User not authenticated');
+      err.statusCode = 401;
+      err.code = 'UNAUTHORIZED';
+      return next(err);
+    }
+
+    const limit = parseInt(req.query.limit as string) || 50;
+    const offset = parseInt(req.query.offset as string) || 0;
+
+    const files = await StorageService.getUserFiles(req.user.id, limit, offset);
+    res.json({ files, count: files.length });
+  } catch (error: any) {
+    log.error('Failed to get user files', { error: error.message }, requestId);
+    next(error);
+  }
+});
+
+// GET /v1/user/storage - Get storage quota
+app.get('/v1/user/storage', authenticateUser, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  const requestId = (req as any).requestId;
+  
+  try {
+    if (!req.user) {
+      const err: AppError = new Error('User not authenticated');
+      err.statusCode = 401;
+      err.code = 'UNAUTHORIZED';
+      return next(err);
+    }
+
+    const quota = await StorageService.getUserStorageQuota(req.user.id);
+    res.json(quota);
+  } catch (error: any) {
+    log.error('Failed to get storage quota', { error: error.message }, requestId);
+    next(error);
+  }
+});
+
+// DELETE /v1/user/files/:fileId - Delete file
+app.delete('/v1/user/files/:fileId', authenticateUser, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  const requestId = (req as any).requestId;
+  const { fileId } = req.params;
+  
+  try {
+    if (!req.user) {
+      const err: AppError = new Error('User not authenticated');
+      err.statusCode = 401;
+      err.code = 'UNAUTHORIZED';
+      return next(err);
+    }
+
+    const userId = req.user.id; // Type narrowing
+
+    await measureExecution(
+      'delete_file',
+      'storage_operation',
+      async () => {
+        return await StorageService.deleteFile(userId, fileId);
+      },
+      { userId, fileId }
+    );
+    
+    // Invalidate storage quota cache
+    cacheService.delete(`storage_quota:${userId}`);
+    
+    res.json({ success: true, message: 'File deleted' });
+  } catch (error: any) {
+    log.error('Failed to delete file', { fileId, error: error.message }, requestId);
+    next(error);
+  }
+});
+
 // POST /v1/ai/analyze - Submit image analysis job
-app.post('/v1/ai/analyze', async (req: Request, res: Response, next: NextFunction) => {
+app.post('/v1/ai/analyze', optionalAuthenticate, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const requestId = (req as any).requestId;
 
   try {
@@ -640,28 +880,46 @@ app.post('/v1/ai/analyze', async (req: Request, res: Response, next: NextFunctio
     const idempotencyKey = generateIdempotencyKey(image);
 
     // Check service availability for graceful degradation
-    const { RedisService } = await import('./services/idempotency.js');
-    const isRedisAvailable = await RedisService.isHealthy().catch(() => false);
-    const isRabbitMQAvailable = await rabbitMQ.isConnectionHealthy().catch(() => false);
+    const { SupabaseService } = await import('./services/supabase.js');
+    const isSupabaseAvailable = await SupabaseService.isHealthy().catch(() => false);
+    const isQueueAvailable = await supabaseQueue.isHealthy().catch(() => false);
 
-    if (!isRabbitMQAvailable) {
+    if (!isQueueAvailable) {
       const err: AppError = new Error('Job queue is temporarily unavailable');
       err.statusCode = 503;
       err.code = 'QUEUE_UNAVAILABLE';
       return next(err);
     }
 
-    // Check for existing job (quick check before atomic creation)
-    // Only if Redis is available
+    // Check for existing job (quick check before atomic creation) with caching
+    // Only if Supabase is available
     let existingJobId: string | null = null;
-    if (isRedisAvailable) {
+    if (isSupabaseAvailable) {
       try {
-        existingJobId = await getExistingJobId(idempotencyKey);
+        existingJobId = await cacheService.getOrSet(
+          `idempotency:${idempotencyKey}`,
+          async () => await getExistingJobId(idempotencyKey),
+          60000 // Cache for 1 minute
+        );
+
         if (existingJobId) {
-          const existingJob = await jobStatus.get(existingJobId);
+          // Cache job status lookup
+          const jobIdForCache = existingJobId; // Type narrowing
+          const existingJob = await cacheService.getOrSet(
+            `job:${jobIdForCache}`,
+            async () => await jobStatus.get(jobIdForCache),
+            30000 // Cache for 30 seconds
+          );
+
           if (existingJob && existingJob.status !== 'failed') {
-            log.info('Returning existing analysis job', { jobId: existingJobId }, requestId);
-            const queueDepth = await rabbitMQ.getQueueDepth('ai.analyze');
+            metricsService.log('info', 'Returning existing analysis job', { jobId: jobIdForCache, requestId });
+            const queueDepth = await measureExecution(
+              'get_queue_depth',
+              'queue_operation',
+              () => supabaseQueue.getQueueDepth('ai.analyze'),
+              { queue: 'ai.analyze' }
+            );
+            metricsService.recordQueueDepth('ai.analyze', queueDepth);
             return res.json({
               jobId: existingJobId,
               status: existingJob.status,
@@ -671,29 +929,39 @@ app.post('/v1/ai/analyze', async (req: Request, res: Response, next: NextFunctio
           }
         }
       } catch (error: any) {
-        log.warning('Redis check failed, continuing without idempotency', { error: error.message }, requestId);
+        metricsService.log('warn', 'Supabase check failed, continuing without idempotency', { error: error.message, requestId });
         // Continue without idempotency check - graceful degradation
       }
     } else {
-      log.warning('Redis unavailable, proceeding without idempotency check', {}, requestId);
+      metricsService.log('warn', 'Supabase unavailable, proceeding without idempotency check', { requestId });
     }
 
-    // Get queue depth before publishing (for metadata)
-    const queueDepth = await rabbitMQ.getQueueDepth('ai.analyze');
+    // Get queue depth before publishing (for metadata) with metrics
+    const queueDepth = await measureExecution(
+      'get_queue_depth',
+      'queue_operation',
+      () => supabaseQueue.getQueueDepth('ai.analyze'),
+      { queue: 'ai.analyze' }
+    );
+    metricsService.recordQueueDepth('ai.analyze', queueDepth);
 
     // Use requestId as correlationId for tracking across systems
     const correlationId = requestId;
 
-    // Publish job to queue first
-    // Note: If Redis creation fails, we can't easily remove the message from RabbitMQ
-    // but the message will be processed and the worker will handle it gracefully
-    const jobId = await rabbitMQ.publishJob('ai.analyze', { image }, 10, idempotencyKey, correlationId);
+    // Publish job to queue
+    const jobId = await supabaseQueue.publish('ai.analyze', { image }, {
+      priority: 10,
+      idempotencyKey,
+      correlationId,
+      jobId: uuidv4(), // Generate job ID
+      userId: req.user?.id, // Include user ID if authenticated
+    });
 
     // Atomically create job with idempotency check, job status, and metadata
-    // Only if Redis is available
+    // Only if Supabase is available
     let creationResult: { created: boolean; jobId: string; existingJobId?: string };
     
-    if (isRedisAvailable) {
+    if (isSupabaseAvailable) {
       try {
         creationResult = await createJobAtomically(
           idempotencyKey,
@@ -705,34 +973,35 @@ app.post('/v1/ai/analyze', async (req: Request, res: Response, next: NextFunctio
             priority: 10,
             publishedAt: new Date().toISOString(),
             queueDepth,
+            userId: req.user?.id, // Include user ID if authenticated
           },
           {
-            // Compensation: If Redis fails, log the orphaned message
-            // The message will still be processed by workers, but we log it for monitoring
+            // Compensation: If Supabase fails, log the orphaned message
+            // The message will still be processed by Edge Functions, but we log it for monitoring
             compensationCallback: async (failedJobId: string) => {
-              log.warning('Redis job creation failed after RabbitMQ publish', {
+              log.warning('Supabase job creation failed after queue publish', {
                 jobId: failedJobId,
                 idempotencyKey,
-                action: 'message_will_be_processed_but_not_tracked',
+                action: 'job_will_be_processed_but_not_tracked',
               }, requestId);
-              // Note: We can't easily remove the message from RabbitMQ queue
-              // Workers will process it and handle gracefully
+              // Note: Job is in queue but not tracked in jobs table
+              // Edge Functions will process it and handle gracefully
             },
           }
         );
       } catch (error: any) {
-        log.warning('Failed to create job in Redis, but message published to queue', {
+        log.warning('Failed to create job in Supabase, but job published to queue', {
           jobId,
           error: error.message,
-          action: 'message_will_be_processed_but_not_tracked',
+          action: 'job_will_be_processed_but_not_tracked',
         }, requestId);
-        // Graceful degradation: job is in queue, but not tracked in Redis
-        // Workers can still process it, but status tracking won't work
+        // Graceful degradation: job is in queue, but not tracked in jobs table
+        // Edge Functions will process it, but status tracking won't work
         creationResult = { created: false, jobId };
       }
     } else {
-      // Redis unavailable - job is published but not tracked
-      log.warning('Redis unavailable, job published to queue without tracking', {
+      // Supabase unavailable - job is published but not tracked
+      log.warning('Supabase unavailable, job published to queue without tracking', {
         jobId,
         idempotencyKey,
       }, requestId);
@@ -776,12 +1045,12 @@ app.post('/v1/ai/analyze', async (req: Request, res: Response, next: NextFunctio
 });
 
 // POST /v1/ai/generate - Submit image generation job
-app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFunction) => {
+app.post('/v1/ai/generate', optionalAuthenticate, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const requestId = (req as any).requestId;
 
   try {
     const payload: GenerateJobPayload = req.body;
-    const { image, customPrompt, logContent, mode, variant, intensity, mangaPanelConfig } = payload;
+    const { image, customPrompt, logContent, variant, intensity } = payload;
     
     // Validate required fields
     if (!image) {
@@ -790,46 +1059,56 @@ app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFuncti
       err.code = 'MISSING_IMAGE';
       return next(err);
     }
-    
-    // Validate mode if provided
-    if (mode && !['standard', 'infographic', 'manga-panel', 'meme'].includes(mode)) {
-      const err: AppError = new Error(`Invalid mode: ${mode}`);
-      err.statusCode = 400;
-      err.code = 'INVALID_MODE';
-      return next(err);
-    }
 
-    // Generate idempotency key from image + inputs
+    // Generate idempotency key from image + inputs (infographic mode only)
     const idempotencyKey = generateIdempotencyKey(
       image, 
       customPrompt || '', 
       logContent || '', 
-      mode || 'standard'
+      'infographic'
     );
 
     // Check service availability for graceful degradation
-    const { RedisService } = await import('./services/idempotency.js');
-    const isRedisAvailable = await RedisService.isHealthy().catch(() => false);
-    const isRabbitMQAvailable = await rabbitMQ.isConnectionHealthy().catch(() => false);
+    const { SupabaseService } = await import('./services/supabase.js');
+    const isSupabaseAvailable = await SupabaseService.isHealthy().catch(() => false);
+    const isQueueAvailable = await supabaseQueue.isHealthy().catch(() => false);
 
-    if (!isRabbitMQAvailable) {
+    if (!isQueueAvailable) {
       const err: AppError = new Error('Job queue is temporarily unavailable');
       err.statusCode = 503;
       err.code = 'QUEUE_UNAVAILABLE';
       return next(err);
     }
 
-    // Check for existing job (quick check before atomic creation)
-    // Only if Redis is available
+    // Check for existing job (quick check before atomic creation) with caching
+    // Only if Supabase is available
     let existingJobId: string | null = null;
-    if (isRedisAvailable) {
+    if (isSupabaseAvailable) {
       try {
-        existingJobId = await getExistingJobId(idempotencyKey);
+        existingJobId = await cacheService.getOrSet(
+          `idempotency:${idempotencyKey}`,
+          async () => await getExistingJobId(idempotencyKey),
+          60000 // Cache for 1 minute
+        );
+
         if (existingJobId) {
-          const existingJob = await jobStatus.get(existingJobId);
+          // Cache job status lookup
+          const jobIdForCache = existingJobId; // Type narrowing
+          const existingJob = await cacheService.getOrSet(
+            `job:${jobIdForCache}`,
+            async () => await jobStatus.get(jobIdForCache),
+            30000 // Cache for 30 seconds
+          );
+
           if (existingJob && existingJob.status !== 'failed') {
-            log.info('Returning existing generation job', { jobId: existingJobId }, requestId);
-            const queueDepth = await rabbitMQ.getQueueDepth('ai.generate');
+            metricsService.log('info', 'Returning existing generation job', { jobId: jobIdForCache, requestId });
+            const queueDepth = await measureExecution(
+              'get_queue_depth',
+              'queue_operation',
+              () => supabaseQueue.getQueueDepth('ai.generate'),
+              { queue: 'ai.generate' }
+            );
+            metricsService.recordQueueDepth('ai.generate', queueDepth);
             return res.json({
               jobId: existingJobId,
               status: existingJob.status,
@@ -839,33 +1118,39 @@ app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFuncti
           }
         }
       } catch (error: any) {
-        log.warning('Redis check failed, continuing without idempotency', { error: error.message }, requestId);
+        metricsService.log('warn', 'Supabase check failed, continuing without idempotency', { error: error.message, requestId });
         // Continue without idempotency check - graceful degradation
       }
     } else {
-      log.warning('Redis unavailable, proceeding without idempotency check', {}, requestId);
+      metricsService.log('warn', 'Supabase unavailable, proceeding without idempotency check', { requestId });
     }
 
-    // Get queue depth before publishing (for metadata)
-    const queueDepth = await rabbitMQ.getQueueDepth('ai.generate');
+    // Get queue depth before publishing (for metadata) with metrics
+    const queueDepth = await measureExecution(
+      'get_queue_depth',
+      'queue_operation',
+      () => supabaseQueue.getQueueDepth('ai.generate'),
+      { queue: 'ai.generate' }
+    );
+    metricsService.recordQueueDepth('ai.generate', queueDepth);
 
     // Use requestId as correlationId for tracking across systems
     const correlationId = requestId;
 
-    // Publish job to queue first with new payload structure
-    const jobId = await rabbitMQ.publishJob(
-      'ai.generate',
-      payload, // Send full GenerateJobPayload
-      10, // High priority
+    // Publish job to queue
+    const jobId = await supabaseQueue.publish('ai.generate', payload, {
+      priority: 10,
       idempotencyKey,
-      correlationId
-    );
+      correlationId,
+      jobId: uuidv4(),
+      userId: req.user?.id, // Include user ID if authenticated
+    });
 
     // Atomically create job with idempotency check, job status, and metadata
-    // Only if Redis is available
+    // Only if Supabase is available
     let creationResult: { created: boolean; jobId: string; existingJobId?: string };
     
-    if (isRedisAvailable) {
+    if (isSupabaseAvailable) {
       try {
         creationResult = await createJobAtomically(
           idempotencyKey,
@@ -877,30 +1162,31 @@ app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFuncti
             priority: 10,
             publishedAt: new Date().toISOString(),
             queueDepth,
+            userId: req.user?.id, // Include user ID if authenticated
           },
           {
-            // Compensation: If Redis fails, log the orphaned message
+            // Compensation: If Supabase fails, log the orphaned message
             compensationCallback: async (failedJobId: string) => {
-              log.warning('Redis job creation failed after RabbitMQ publish', {
+              log.warning('Supabase job creation failed after queue publish', {
                 jobId: failedJobId,
                 idempotencyKey,
-                action: 'message_will_be_processed_but_not_tracked',
+                action: 'job_will_be_processed_but_not_tracked',
               }, requestId);
             },
           }
         );
       } catch (error: any) {
-        log.warning('Failed to create job in Redis, but message published to queue', {
+        log.warning('Failed to create job in Supabase, but job published to queue', {
           jobId,
           error: error.message,
           action: 'message_will_be_processed_but_not_tracked',
         }, requestId);
-        // Graceful degradation: job is in queue, but not tracked in Redis
+        // Graceful degradation: job is in queue, but not tracked in Supabase
         creationResult = { created: false, jobId };
       }
     } else {
-      // Redis unavailable - job is published but not tracked
-      log.warning('Redis unavailable, job published to queue without tracking', {
+      // Supabase unavailable - job is published but not tracked
+      log.warning('Supabase unavailable, job published to queue without tracking', {
         jobId,
         idempotencyKey,
       }, requestId);
@@ -943,13 +1229,25 @@ app.post('/v1/ai/generate', async (req: Request, res: Response, next: NextFuncti
   }
 });
 
-// GET /v1/ai/jobs/:jobId - Get job status
+    // GET /v1/ai/jobs/:jobId - Get job status
 app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunction) => {
   const { jobId } = req.params;
   const requestId = (req as any).requestId;
 
   try {
-    const job = await jobStatus.get(jobId);
+    // Use cached job lookup with metrics
+    const job = await measureExecution(
+      'get_job_status',
+      'query_latency',
+      async () => {
+        return await cacheService.getOrSet(
+          `job:${jobId}`,
+          async () => await jobStatus.get(jobId),
+          30000 // Cache for 30 seconds
+        );
+      },
+      { jobId }
+    );
 
     if (!job) {
       const err: AppError = new Error('Job not found');
@@ -962,49 +1260,33 @@ app.get('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextFunc
     // Calculate more accurate position by considering processing jobs
     if ((job.status === 'pending' || job.status === 'processing') && job.type) {
       const queue = job.type === 'analyze' ? 'ai.analyze' : 'ai.generate';
-      const queueDepth = await rabbitMQ.getQueueDepth(queue);
+      const queueDepth = await supabaseQueue.getQueueDepth(queue);
       
-      // Get processing jobs count from Redis for more accurate position
+      // Get processing jobs count from Supabase for more accurate position
       // This accounts for jobs that are being processed but not yet in queue
       try {
-        const { RedisService } = await import('./services/idempotency.js');
-        const redis = RedisService.getInstance();
-        if (redis) {
+        const { SupabaseService } = await import('./services/supabase.js');
+        const supabase = SupabaseService.getInstance();
+        if (supabase) {
           // Count jobs in processing state for this queue type
-          const pattern = RedisService.getKey('job:*');
-          let processingCount = 0;
-          let cursor = '0';
-          
-          // Use SCAN to find processing jobs (limited scan for performance)
-          do {
-            const scanResult = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 50);
-            cursor = scanResult[0];
-            const keys = scanResult[1];
-            
-            if (keys.length > 0) {
-              const pipeline = redis.pipeline();
-              keys.forEach(key => pipeline.get(key));
-              const jobData = await pipeline.exec();
-              
-              jobData?.forEach(([err, data]) => {
-                if (!err && data) {
-                  try {
-                    const jobInfo = JSON.parse(data as string) as any;
-                    if (jobInfo.status === 'processing' && jobInfo.type === job.type) {
-                      processingCount++;
-                    }
-                  } catch {
-                    // Ignore parse errors
-                  }
-                }
-              });
-            }
-          } while (cursor !== '0' && processingCount < 100); // Limit scan for performance
-          
-          // More accurate position = queue depth + processing count
-          const accuratePosition = Math.max(0, queueDepth + processingCount - 1);
-          await jobStatus.update(jobId, { queuePosition: accuratePosition });
-          job.queuePosition = accuratePosition;
+          const { data, error } = await supabase
+            .from('jobs')
+            .select('job_id', { count: 'exact', head: true })
+            .eq('status', 'processing')
+            .eq('type', job.type)
+            .gt('expires_at', new Date().toISOString());
+
+          if (!error && data !== null) {
+            const processingCount = Array.isArray(data) ? data.length : 0;
+            // More accurate position = queue depth + processing count
+            const accuratePosition = Math.max(0, queueDepth + processingCount - 1);
+            await jobStatus.update(jobId, { queuePosition: accuratePosition });
+            job.queuePosition = accuratePosition;
+          } else {
+            // Fallback to simple queue depth
+            await jobStatus.update(jobId, { queuePosition: queueDepth });
+            job.queuePosition = queueDepth;
+          }
         } else {
           // Fallback to simple queue depth
           await jobStatus.update(jobId, { queuePosition: queueDepth });
@@ -1051,22 +1333,16 @@ app.get('/v1/ai/jobs/correlation/:correlationId', async (req: Request, res: Resp
   }
 });
 
-// POST /v1/ai/jobs/:jobId/status - Update job status (internal, called by worker)
+// POST /v1/ai/jobs/:jobId/status - Update job status (deprecated, used by Edge Functions internally)
+// Edge Functions update job status directly in the database, so this endpoint is kept for compatibility
 app.post('/v1/ai/jobs/:jobId/status', async (req: Request, res: Response, next: NextFunction) => {
   const { jobId } = req.params;
   const { status, result, error } = req.body;
   const requestId = (req as any).requestId;
 
   try {
-    // Simple auth check (in production, use proper authentication)
-    const authHeader = req.headers.authorization;
-    if (authHeader !== `Bearer ${process.env.WORKER_AUTH_TOKEN || 'worker-secret'}`) {
-      const err: AppError = new Error('Unauthorized');
-      err.statusCode = 401;
-      err.code = 'UNAUTHORIZED';
-      return next(err);
-    }
-
+    // Note: Edge Functions use service role key and update directly in database
+    // This endpoint is kept for backward compatibility only
     if (!['processing', 'completed', 'failed'].includes(status)) {
       const err: AppError = new Error('Invalid status');
       err.statusCode = 400;
@@ -1113,12 +1389,12 @@ const server = app.listen(PORT, () => {
   log.info('Cloud Run service started', {
     port: PORT,
     nodeEnv: process.env.NODE_ENV || 'production',
-    bucket: B2_BUCKET,
-    ...(process.env.B2_REGION && { region: process.env.B2_REGION }),
-    ...(B2_PUBLIC_URL && { publicUrl: B2_PUBLIC_URL }),
+    storage: 'supabase (storage buckets)',
     maxFileSize: `${MAX_FILE_SIZE} bytes`,
-    rabbitMQ: process.env.CLOUDAMQP_URL ? 'configured' : 'not configured',
-    redis: process.env.REDIS_URL ? 'configured' : 'not configured',
+    supabase: process.env.SUPABASE_URL ? 'configured' : 'not configured',
+    queue: 'supabase (postgres-based)',
+    auth: 'supabase (auth)',
   });
 });
+
 

@@ -1,13 +1,23 @@
-import { RedisService, DistributedLock } from './idempotency.js';
+/**
+ * Job Status Service using Supabase
+ * 
+ * Replaces Redis-based job status tracking with Supabase Postgres.
+ * Provides job status management with optimistic locking and progress tracking.
+ */
+
+import { SupabaseService } from './supabase.js';
+import { DistributedLock } from './idempotency.js';
+import { cacheService } from './cache.js';
+import { metricsService, measureExecution } from './metrics.js';
 
 export type JobStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
 
 export interface JobProgress {
   stage: 'queued' | 'preparing' | 'calling_api' | 'processing_response' | 'finalizing';
   progress: number; // 0-100
-  message?: string; // Human-readable progress message
-  estimatedTimeRemaining?: number; // Estimated seconds remaining
-  lastUpdated: string; // ISO timestamp
+  message?: string;
+  estimatedTimeRemaining?: number;
+  lastUpdated: string;
 }
 
 export interface JobInfo {
@@ -20,47 +30,18 @@ export interface JobInfo {
   error?: string;
   queuePosition?: number;
   type?: 'analyze' | 'generate';
-  correlationId?: string; // Correlation ID for tracking across systems
-  version?: number; // Optimistic locking version number
-  messageId?: string; // RabbitMQ message ID for correlation
-  deliveryTag?: number; // RabbitMQ delivery tag for tracking
-  progress?: JobProgress; // Progress tracking for long-running operations
-  retryCount?: number; // Number of retry attempts
-  apiCallDuration?: number; // Duration of API call in milliseconds
-  totalDuration?: number; // Total job duration in milliseconds
-}
-
-// TTL for job status (24 hours)
-const JOB_TTL = 86400; // 24 hours in seconds
-
-/**
- * Save job to Redis with TTL (internal helper)
- */
-async function saveJob(job: JobInfo): Promise<void> {
-  const redis = RedisService.getInstance();
-  if (!redis) {
-    // Fallback: log warning in production
-    console.warn('Redis not available, job status not persisted:', job.jobId);
-    return;
-  }
-
-  try {
-    const key = RedisService.getKey(`job:${job.jobId}`);
-    const data = JSON.stringify(job);
-    
-    await RedisService.executeWithCircuitBreaker(
-      () => redis.setex(key, JOB_TTL, data),
-      'setex'
-    );
-  } catch (error) {
-    console.error('Error saving job status:', error);
-    // Graceful degradation - continue without persistence
-  }
+  correlationId?: string;
+  version?: number;
+  messageId?: string;
+  deliveryTag?: number;
+  progress?: JobProgress;
+  retryCount?: number;
+  apiCallDuration?: number;
+  totalDuration?: number;
 }
 
 /**
- * Production-ready job status service using Redis
- * Supports distributed systems with automatic expiration
+ * Production-ready job status service using Supabase
  */
 export const jobStatus = {
   /**
@@ -73,44 +54,131 @@ export const jobStatus = {
     messageId?: string,
     deliveryTag?: number
   ): Promise<JobInfo> {
+    const supabase = SupabaseService.getInstance();
+    if (!supabase) {
+      throw new Error('Supabase not available');
+    }
+
     const job: JobInfo = {
       jobId,
       status: 'pending',
       createdAt: new Date().toISOString(),
       type,
       correlationId,
-      version: 1, // Start with version 1 for optimistic locking
+      version: 1,
       messageId,
       deliveryTag,
     };
-    
-    await saveJob(job);
+
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(); // 24 hours
+
+    await SupabaseService.executeWithCircuitBreaker(
+      async () => {
+        const { error } = await supabase
+          .from('jobs')
+          .insert({
+            job_id: jobId,
+            status: 'pending',
+            type: type || null,
+            correlation_id: correlationId || null,
+            message_id: messageId || null,
+            delivery_tag: deliveryTag || null,
+            version: 1,
+            expires_at: expiresAt,
+          });
+
+        if (error) throw error;
+      },
+      'createJob'
+    );
+
     return job;
   },
 
   /**
-   * Get job status by ID
+   * Get job status by ID (with caching)
    */
   async get(jobId: string): Promise<JobInfo | undefined> {
-    const redis = RedisService.getInstance();
-    if (!redis) {
-      // Fallback to in-memory if Redis not available (development only)
+    const cacheKey = `job:${jobId}`;
+    
+    // Try cache first
+    const cached = cacheService.get<JobInfo>(cacheKey);
+    if (cached) {
+      metricsService.recordCacheOperation('hit', cacheKey);
+      return cached;
+    }
+    metricsService.recordCacheOperation('miss', cacheKey);
+
+    const supabase = SupabaseService.getInstance();
+    if (!supabase) {
       return undefined;
     }
 
     try {
-      const key = RedisService.getKey(`job:${jobId}`);
-      const data = await RedisService.executeWithCircuitBreaker(
-        () => redis.get(key),
-        'get'
+      const result = await measureExecution(
+        'get_job_status',
+        'query_latency',
+        async () => {
+          const { data, error } = await SupabaseService.executeWithCircuitBreaker(
+            async () => {
+              return await supabase
+                .from('jobs')
+                .select('*')
+                .eq('job_id', jobId)
+                .gt('expires_at', new Date().toISOString())
+                .single();
+            },
+            'getJob'
+          );
+
+          if (error) {
+            if (error.code === 'PGRST116') {
+              return null;
+            }
+            throw error;
+          }
+
+          if (!data) {
+            return null;
+          }
+
+          return {
+            jobId: data.job_id,
+            status: data.status as JobStatus,
+            createdAt: data.created_at,
+            startedAt: data.started_at || undefined,
+            completedAt: data.completed_at || undefined,
+            result: data.result || undefined,
+            error: data.error || undefined,
+            queuePosition: data.queue_position || undefined,
+            type: data.type as 'analyze' | 'generate' | undefined,
+            correlationId: data.correlation_id || undefined,
+            version: data.version || undefined,
+            messageId: data.message_id || undefined,
+            deliveryTag: data.delivery_tag || undefined,
+            progress: data.progress as JobProgress | undefined,
+            retryCount: data.retry_count || undefined,
+            apiCallDuration: data.api_call_duration || undefined,
+            totalDuration: data.total_duration || undefined,
+          } as JobInfo;
+        },
+        { jobId }
       );
-      
-      if (!data) {
+
+      if (!result) {
         return undefined;
       }
+
+      // Cache the result based on job status
+      // Longer TTL for completed/failed jobs, shorter for pending/processing
+      const ttl = result.status === 'completed' || result.status === 'failed' 
+        ? 300000 // 5 minutes for final states
+        : 30000; // 30 seconds for pending/processing
       
-      return JSON.parse(data) as JobInfo;
+      cacheService.set(cacheKey, result, ttl);
+      return result;
     } catch (error) {
+      metricsService.recordError('query_error', 'get_job_status', { jobId, error: (error as Error).message });
       console.error('Error getting job status:', error);
       return undefined;
     }
@@ -122,22 +190,64 @@ export const jobStatus = {
    */
   async update(jobId: string, updates: Partial<JobInfo>, expectedVersion?: number): Promise<boolean> {
     const job = await this.get(jobId);
-    if (job) {
-      // Optimistic locking: check version if provided
-      if (expectedVersion !== undefined && job.version !== undefined) {
-        if (job.version !== expectedVersion) {
-          console.warn(`Job ${jobId} version mismatch: expected ${expectedVersion}, got ${job.version}`);
-          return false; // Conflict detected
-        }
-      }
-      
-      // Increment version for optimistic locking
-      const newVersion = (job.version || 1) + 1;
-      Object.assign(job, updates, { version: newVersion });
-      await saveJob(job);
-      return true;
+    if (!job) {
+      return false;
     }
-    return false;
+
+    // Optimistic locking: check version if provided
+    if (expectedVersion !== undefined && job.version !== undefined) {
+      if (job.version !== expectedVersion) {
+        console.warn(`Job ${jobId} version mismatch: expected ${expectedVersion}, got ${job.version}`);
+        return false; // Conflict detected
+      }
+    }
+
+    const supabase = SupabaseService.getInstance();
+    if (!supabase) {
+      return false;
+    }
+
+    // Increment version for optimistic locking
+    const newVersion = (job.version || 1) + 1;
+
+    // Build update object
+    const updateData: any = {
+      version: newVersion,
+    };
+
+    if (updates.status !== undefined) updateData.status = updates.status;
+    if (updates.startedAt !== undefined) updateData.started_at = updates.startedAt;
+    if (updates.completedAt !== undefined) updateData.completed_at = updates.completedAt;
+    if (updates.result !== undefined) updateData.result = updates.result;
+    if (updates.error !== undefined) updateData.error = updates.error;
+    if (updates.queuePosition !== undefined) updateData.queue_position = updates.queuePosition;
+    if (updates.progress !== undefined) updateData.progress = updates.progress;
+    if (updates.retryCount !== undefined) updateData.retry_count = updates.retryCount;
+    if (updates.apiCallDuration !== undefined) updateData.api_call_duration = updates.apiCallDuration;
+    if (updates.totalDuration !== undefined) updateData.total_duration = updates.totalDuration;
+
+    try {
+      await SupabaseService.executeWithCircuitBreaker(
+        async () => {
+          const { error } = await supabase
+            .from('jobs')
+            .update(updateData)
+            .eq('job_id', jobId)
+            .eq('version', job.version || 1); // Optimistic locking check
+
+          if (error) throw error;
+        },
+        'updateJob'
+      );
+
+      // Invalidate cache after update
+      cacheService.delete(`job:${jobId}`);
+      
+      return true;
+    } catch (error) {
+      console.error('Error updating job:', error);
+      return false;
+    }
   },
 
   /**
@@ -156,20 +266,24 @@ export const jobStatus = {
     };
 
     const now = new Date().toISOString();
-    job.status = status;
+    const updateData: any = {
+      status,
+    };
+
     if (status === 'processing') {
-      job.startedAt = job.startedAt || now;
+      updateData.started_at = job.startedAt || now;
     } else if (status === 'completed' || status === 'failed') {
-      job.completedAt = now;
+      updateData.completed_at = now;
       // Calculate total duration if startedAt exists
       if (job.startedAt) {
-        job.totalDuration = new Date(now).getTime() - new Date(job.startedAt).getTime();
+        updateData.total_duration = new Date(now).getTime() - new Date(job.startedAt).getTime();
       }
     }
-    if (result !== undefined) job.result = result;
-    if (error !== undefined) job.error = error;
-    
-    await saveJob(job);
+
+    if (result !== undefined) updateData.result = result;
+    if (error !== undefined) updateData.error = error;
+
+    await this.update(jobId, updateData);
   },
 
   /**
@@ -196,9 +310,7 @@ export const jobStatus = {
       lastUpdated: new Date().toISOString(),
     };
 
-    job.progress = updatedProgress;
-    await saveJob(job);
-    return true;
+    return await this.update(jobId, { progress: updatedProgress });
   },
 
   /**
@@ -210,20 +322,16 @@ export const jobStatus = {
       return 0;
     }
 
-    job.retryCount = (job.retryCount || 0) + 1;
-    await saveJob(job);
-    return job.retryCount;
+    const newRetryCount = (job.retryCount || 0) + 1;
+    await this.update(jobId, { retryCount: newRetryCount });
+    return newRetryCount;
   },
 
   /**
    * Record API call duration
    */
   async recordApiCallDuration(jobId: string, duration: number): Promise<void> {
-    const job = await this.get(jobId);
-    if (job) {
-      job.apiCallDuration = duration;
-      await saveJob(job);
-    }
+    await this.update(jobId, { apiCallDuration: duration });
   },
 
   /**
@@ -232,61 +340,55 @@ export const jobStatus = {
   async cancel(jobId: string): Promise<boolean> {
     const job = await this.get(jobId);
     if (job && job.status === 'pending') {
-      job.status = 'cancelled';
-      await saveJob(job);
+      await this.setStatus(jobId, 'cancelled');
       return true;
     }
     return false;
   },
 
   /**
-   * Get jobs by correlation ID (for tracking related jobs)
+   * Get jobs by correlation ID
    */
   async getByCorrelationId(correlationId: string): Promise<JobInfo[]> {
-    const redis = RedisService.getInstance();
-    if (!redis) {
+    const supabase = SupabaseService.getInstance();
+    if (!supabase) {
       return [];
     }
 
     try {
-      // Search for jobs with this correlation ID
-      // Note: This is a simple implementation that scans job keys
-      // For better performance with many jobs, consider using Redis Search or
-      // maintaining a separate index: correlationId -> jobIds
-      const pattern = RedisService.getKey('job:*');
-      const keys: string[] = [];
-      let cursor = '0';
-
-      do {
-        const result = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
-        cursor = result[0];
-        keys.push(...result[1]);
-      } while (cursor !== '0');
-
-      // Get all jobs and filter by correlationId
-      const jobs: JobInfo[] = [];
-      if (keys.length > 0) {
-        const pipeline = redis.pipeline();
-        keys.forEach(key => pipeline.get(key));
-        const results = await pipeline.exec();
-
-        results?.forEach(([err, data]) => {
-          if (!err && data) {
-            try {
-              const job = JSON.parse(data as string) as JobInfo;
-              if (job.correlationId === correlationId) {
-                jobs.push(job);
-              }
-            } catch (parseError) {
-              // Ignore parse errors
-            }
-          }
-        });
-      }
-
-      return jobs.sort((a, b) => 
-        new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+      const { data, error } = await SupabaseService.executeWithCircuitBreaker(
+        async () => {
+          return await supabase
+            .from('jobs')
+            .select('*')
+            .eq('correlation_id', correlationId)
+            .gt('expires_at', new Date().toISOString())
+            .order('created_at', { ascending: true });
+        },
+        'getByCorrelationId'
       );
+
+      if (error) throw error;
+
+      return (data || []).map((row: any) => ({
+        jobId: row.job_id,
+        status: row.status as JobStatus,
+        createdAt: row.created_at,
+        startedAt: row.started_at || undefined,
+        completedAt: row.completed_at || undefined,
+        result: row.result || undefined,
+        error: row.error || undefined,
+        queuePosition: row.queue_position || undefined,
+        type: row.type as 'analyze' | 'generate' | undefined,
+        correlationId: row.correlation_id || undefined,
+        version: row.version || undefined,
+        messageId: row.message_id || undefined,
+        deliveryTag: row.delivery_tag || undefined,
+        progress: row.progress as JobProgress | undefined,
+        retryCount: row.retry_count || undefined,
+        apiCallDuration: row.api_call_duration || undefined,
+        totalDuration: row.total_duration || undefined,
+      }));
     } catch (error) {
       console.error('Error getting jobs by correlation ID:', error);
       return [];
@@ -297,27 +399,46 @@ export const jobStatus = {
    * Get multiple jobs by IDs (batch operation)
    */
   async getMany(jobIds: string[]): Promise<Map<string, JobInfo>> {
-    const redis = RedisService.getInstance();
-    if (!redis || jobIds.length === 0) {
+    const supabase = SupabaseService.getInstance();
+    if (!supabase || jobIds.length === 0) {
       return new Map();
     }
 
     try {
-      const keys = jobIds.map(id => RedisService.getKey(`job:${id}`));
-      const results = await RedisService.pipeline(
-        keys.map(key => ['get', key] as [string, ...any[]])
-      ) as (string | null)[];
+      const { data, error } = await SupabaseService.executeWithCircuitBreaker(
+        async () => {
+          return await supabase
+            .from('jobs')
+            .select('*')
+            .in('job_id', jobIds)
+            .gt('expires_at', new Date().toISOString());
+        },
+        'getManyJobs'
+      );
+
+      if (error) throw error;
 
       const jobs = new Map<string, JobInfo>();
-      results.forEach((data: string | null) => {
-        if (data) {
-          try {
-            const job = JSON.parse(data) as JobInfo;
-            jobs.set(job.jobId, job);
-          } catch (error) {
-            console.error('Error parsing job data:', error);
-          }
-        }
+      (data || []).forEach((row: any) => {
+        jobs.set(row.job_id, {
+          jobId: row.job_id,
+          status: row.status as JobStatus,
+          createdAt: row.created_at,
+          startedAt: row.started_at || undefined,
+          completedAt: row.completed_at || undefined,
+          result: row.result || undefined,
+          error: row.error || undefined,
+          queuePosition: row.queue_position || undefined,
+          type: row.type as 'analyze' | 'generate' | undefined,
+          correlationId: row.correlation_id || undefined,
+          version: row.version || undefined,
+          messageId: row.message_id || undefined,
+          deliveryTag: row.delivery_tag || undefined,
+          progress: row.progress as JobProgress | undefined,
+          retryCount: row.retry_count || undefined,
+          apiCallDuration: row.api_call_duration || undefined,
+          totalDuration: row.total_duration || undefined,
+        });
       });
 
       return jobs;
@@ -328,18 +449,15 @@ export const jobStatus = {
   },
 
   /**
-   * Cleanup is handled automatically by Redis TTL
-   * This method is kept for compatibility but does nothing
+   * Cleanup is handled automatically by Supabase TTL (expires_at)
    */
   cleanup(): void {
-    // Redis TTL handles cleanup automatically
+    // Supabase TTL handles cleanup automatically
     // No manual cleanup needed
   },
 
   /**
    * Process job with distributed lock to prevent duplicate processing
-   * This is the recommended way for workers to process jobs
-   * Enhanced to ensure Redis updates complete before returning
    */
   async processWithLock<T>(
     jobId: string,
@@ -350,10 +468,8 @@ export const jobStatus = {
       async () => {
         const job = await this.get(jobId);
         if (!job) {
-          // If job doesn't exist in Redis, create it as pending
-          // This handles cases where RabbitMQ message exists but Redis entry was lost
-          console.warn(`Job ${jobId} not found in Redis, creating as pending`);
-          // Try to extract message metadata if available
+          // If job doesn't exist, create it as pending
+          console.warn(`Job ${jobId} not found in Supabase, creating as pending`);
           await this.create(jobId);
           const newJob = await this.get(jobId);
           if (!newJob) {
@@ -375,20 +491,23 @@ export const jobStatus = {
         }
 
         // Update to processing - ensure this completes before proceeding
-        // Use optimistic locking to prevent conflicts
         const currentVersion = job.version || 1;
-        const updateSuccess = await this.update(jobId, { status: 'processing', startedAt: new Date().toISOString() }, currentVersion);
+        const updateSuccess = await this.update(
+          jobId,
+          { status: 'processing', startedAt: new Date().toISOString() },
+          currentVersion
+        );
+
         if (!updateSuccess) {
           // Version conflict - retry by getting fresh job state
           const freshJob = await this.get(jobId);
           if (freshJob && freshJob.status === 'processing') {
-            // Already processing, might be another worker - check if we should proceed
             console.warn(`Job ${jobId} already in processing state, may be duplicate`);
           } else {
             throw new Error(`Failed to update job ${jobId} to processing status (version conflict)`);
           }
         }
-        
+
         // Verify the update was successful
         const updatedJob = await this.get(jobId);
         if (!updatedJob || updatedJob.status !== 'processing') {
@@ -398,41 +517,36 @@ export const jobStatus = {
         try {
           // Process job
           const result = await processor(job);
-          
+
           // Ensure result is stored before returning
-          // The processor should call setStatus, but we verify here
           const finalJob = await this.get(jobId);
           if (finalJob && finalJob.status === 'processing') {
-            // If still processing, the processor didn't update status
-            // This shouldn't happen if processor follows the pattern, but safety check
             console.warn(`Job ${jobId} still in processing state after processor completed`);
           }
-          
+
           return result;
         } catch (error: any) {
-          // Update to failed on error - ensure this completes
-          // Use optimistic locking to prevent conflicts
+          // Update to failed on error
           try {
             const currentJob = await this.get(jobId);
             if (currentJob) {
               const currentVersion = currentJob.version || 1;
               const updateSuccess = await this.update(
-                jobId, 
-                { 
-                  status: 'failed', 
+                jobId,
+                {
+                  status: 'failed',
                   completedAt: new Date().toISOString(),
-                  error: error.message 
-                }, 
+                  error: error.message,
+                },
                 currentVersion
               );
               if (!updateSuccess) {
-                // Version conflict - try once more without version check
                 await this.setStatus(jobId, 'failed', undefined, error.message);
               }
             } else {
               await this.setStatus(jobId, 'failed', undefined, error.message);
             }
-            
+
             // Verify update
             const failedJob = await this.get(jobId);
             if (failedJob && failedJob.status !== 'failed') {
@@ -440,7 +554,6 @@ export const jobStatus = {
             }
           } catch (statusError) {
             console.error(`Error updating job ${jobId} to failed:`, statusError);
-            // Don't throw - the original error is more important
           }
           throw error;
         }
@@ -449,4 +562,3 @@ export const jobStatus = {
     );
   },
 };
-
