@@ -169,12 +169,13 @@ class SupabaseService {
           // Disable prepared statements for transaction mode pooling
           // This is recommended for serverless/edge function deployments
           fetch: (url, options = {}) => {
+            // Preserve all existing headers (including apikey that Supabase adds)
+            const existingHeaders = new Headers(options.headers);
+            existingHeaders.set('Connection', 'keep-alive'); // Keep connections alive for pooling
+            
             return fetch(url, {
               ...options,
-              headers: {
-                ...options.headers,
-                'Connection': 'keep-alive', // Keep connections alive for pooling
-              },
+              headers: existingHeaders,
             });
           },
         },
