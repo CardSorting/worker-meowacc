@@ -127,24 +127,42 @@ const requestLoggingMiddleware = (req: Request, res: Response, next: NextFunctio
 
 // Error handling middleware
 const errorHandler = (err: AppError, req: Request, res: Response, _next: NextFunction) => {
-  const requestId = (req as any).requestId;
-  const statusCode = err.statusCode || 500;
-  const severity = statusCode >= 500 ? 'ERROR' : 'WARNING';
-  
-  log[severity.toLowerCase() as keyof typeof log]('Request error', {
-    error: err.message,
-    stack: process.env.NODE_ENV === 'development' ? err.stack : undefined,
-    statusCode,
-    code: err.code,
-  }, requestId);
-  
-  res.status(statusCode).json({
-    error: err.message || 'Internal server error',
-    code: err.code || 'INTERNAL_ERROR',
-    requestId,
-    timestamp: new Date().toISOString(),
-    ...(process.env.NODE_ENV === 'development' && { details: err.details }),
-  });
+  // Safety: Ensure we always return JSON, even if something goes wrong
+  if (res.headersSent) {
+    // Response already sent, can't modify
+    return;
+  }
+
+  try {
+    const requestId = (req as any).requestId;
+    const statusCode = err?.statusCode || 500;
+    const severity = statusCode >= 500 ? 'ERROR' : 'WARNING';
+    
+    log[severity.toLowerCase() as keyof typeof log]('Request error', {
+      error: err?.message || 'Unknown error',
+      stack: process.env.NODE_ENV === 'development' ? err?.stack : undefined,
+      statusCode,
+      code: err?.code,
+    }, requestId);
+    
+    res.status(statusCode).json({
+      error: err?.message || 'Internal server error',
+      code: err?.code || 'INTERNAL_ERROR',
+      requestId,
+      timestamp: new Date().toISOString(),
+      ...(process.env.NODE_ENV === 'development' && { details: err?.details }),
+    });
+  } catch (handlerError: any) {
+    // Fallback: If error handler itself fails, send minimal JSON response
+    console.error('Error handler failed:', handlerError);
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: 'Internal server error',
+        code: 'HANDLER_ERROR',
+        timestamp: new Date().toISOString(),
+      });
+    }
+  }
 };
 
 const app = express();
@@ -923,23 +941,38 @@ app.post('/v1/ai/analyze', authenticateUser, async (req: AuthenticatedRequest, r
     const idempotencyKey = generateIdempotencyKey(image);
 
     // OPTIMIZATION: Parallelize service health checks
-    const { SupabaseService } = await import('./services/supabase.js');
+    let SupabaseService: any = null;
+    try {
+      const supabaseModule = await import('./services/supabase.js');
+      SupabaseService = supabaseModule.SupabaseService;
+    } catch (importError: any) {
+      log.warning('Failed to import SupabaseService', { error: importError?.message }, requestId);
+      // Continue without Supabase - graceful degradation
+    }
+
     const [isSupabaseAvailable, isQueueAvailable] = await Promise.all([
-      SupabaseService.isHealthy().catch(() => false),
+      SupabaseService?.isHealthy().catch(() => false) ?? Promise.resolve(false),
       supabaseQueue.isHealthy().catch(() => false),
     ]);
 
     if (!isQueueAvailable) {
       // Get diagnostics for error response (without exposing secrets)
-      const diagnostics = SupabaseService.getDiagnostics();
-      log.warning('Job queue unavailable - health check failed', {
-        connectionState: diagnostics.connectionState,
-        circuitBreakerState: diagnostics.circuitBreakerState,
-        failedConnections: diagnostics.metrics.failedConnections,
-        queriesFailed: diagnostics.metrics.queriesFailed,
-        url: diagnostics.url,
-        keyConfigured: diagnostics.keyConfigured,
-      }, requestId);
+      // Only if SupabaseService is available
+      if (SupabaseService) {
+        try {
+          const diagnostics = SupabaseService.getDiagnostics();
+          log.warning('Job queue unavailable - health check failed', {
+            connectionState: diagnostics.connectionState,
+            circuitBreakerState: diagnostics.circuitBreakerState,
+            failedConnections: diagnostics.metrics.failedConnections,
+            queriesFailed: diagnostics.metrics.queriesFailed,
+            url: diagnostics.url,
+            keyConfigured: diagnostics.keyConfigured,
+          }, requestId);
+        } catch (diagError: any) {
+          log.warning('Failed to get diagnostics', { error: diagError?.message }, requestId);
+        }
+      }
 
       const err: AppError = new Error('Job queue is temporarily unavailable');
       err.statusCode = 503;
@@ -1133,9 +1166,18 @@ app.post('/v1/ai/generate', authenticateUser, async (req: AuthenticatedRequest, 
     );
 
     // OPTIMIZATION: Parallelize service health checks
-    const { SupabaseService } = await import('./services/supabase.js');
+    let SupabaseService: any = null;
+    try {
+      const supabaseModule = await import('./services/supabase.js');
+      SupabaseService = supabaseModule.SupabaseService;
+    } catch (importError: any) {
+      const requestId = (req as any).requestId;
+      log.warning('Failed to import SupabaseService', { error: importError?.message }, requestId);
+      // Continue without Supabase - graceful degradation
+    }
+
     const [isSupabaseAvailable, isQueueAvailable] = await Promise.all([
-      SupabaseService.isHealthy().catch(() => false),
+      SupabaseService?.isHealthy().catch(() => false) ?? Promise.resolve(false),
       supabaseQueue.isHealthy().catch(() => false),
     ]);
 
