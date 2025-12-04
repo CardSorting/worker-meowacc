@@ -695,16 +695,7 @@ app.post('/v1/archive', authenticateUser, upload.single('file'), async (req: Aut
   }
 });
 
-// 404 handler
-app.use((_req: Request, res: Response) => {
-  res.status(404).json({
-    error: 'Not Found',
-    message: 'The requested resource was not found',
-    timestamp: new Date().toISOString(),
-  });
-});
-
-// Error handler (must be last)
+// Error handler (must be before 404 handler)
 app.use(errorHandler);
 
 // Graceful shutdown handler
@@ -1576,6 +1567,15 @@ app.delete('/v1/ai/jobs/:jobId', async (req: Request, res: Response, next: NextF
     log.error('Failed to cancel job', { jobId, error: error.message }, requestId);
     next(error);
   }
+});
+
+// 404 handler (must be last, after all routes)
+app.use((_req: Request, res: Response) => {
+  res.status(404).json({
+    error: 'Not Found',
+    message: 'The requested resource was not found',
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // Start server
