@@ -75,7 +75,20 @@ class SupabaseService {
     const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
     if (!supabaseUrl || !supabaseKey) {
+      if (process.env.NODE_ENV !== 'production') {
+        console.warn('Supabase not configured:', {
+          hasUrl: !!supabaseUrl,
+          hasKey: !!supabaseKey,
+          url: supabaseUrl || 'missing',
+          keyPrefix: supabaseKey ? supabaseKey.substring(0, 8) : 'missing',
+        });
+      }
       return null; // Supabase not configured
+    }
+    
+    // Validate service_role key format (should start with 'eyJ' for JWT or be a long string)
+    if (supabaseKey.length < 50) {
+      console.error('⚠️  Supabase service_role key appears invalid (too short). Expected a long JWT token.');
     }
 
     if (SupabaseService.instance) {
@@ -174,7 +187,7 @@ class SupabaseService {
         },
       });
 
-      // Test connection with timeout
+      // Test connection with timeout and proper authentication verification
       const connectionPromise = client.from('jobs').select('job_id').limit(1);
       const timeoutPromise = new Promise((_, reject) =>
         setTimeout(() => reject(new Error('Connection timeout')), 10000)
@@ -182,8 +195,27 @@ class SupabaseService {
 
       const { error } = await Promise.race([connectionPromise, timeoutPromise]) as any;
       
-      if (error && error.code !== 'PGRST116') { // PGRST116 = table not found (expected on first run)
-        throw error;
+      // Handle different error codes
+      if (error) {
+        // PGRST116 = table not found (expected on first run, but shouldn't happen with migrations)
+        // PGRST301 = connection error
+        // 401 = unauthorized - this is the critical error we need to catch
+        if (error.code === 'PGRST116') {
+          console.warn('Supabase connection test: Table not found (this may indicate missing migrations)');
+        } else if (error.code === 'PGRST301' || error.status === 401 || error.message?.includes('401') || error.message?.includes('Unauthorized')) {
+          // Authentication failure - this is the root cause
+          const keyPrefix = supabaseKey.substring(0, 8);
+          const keyLength = supabaseKey.length;
+          throw new Error(
+            `Supabase authentication failed (401 Unauthorized). ` +
+            `Service role key configured: ${keyLength > 0 ? 'yes' : 'no'} (length: ${keyLength}, prefix: ${keyPrefix}). ` +
+            `Verify SUPABASE_SERVICE_ROLE_KEY environment variable is set correctly. ` +
+            `Error: ${error.message || error.code || 'Unknown'}`
+          );
+        } else {
+          // Other errors - throw as-is
+          throw error;
+        }
       }
 
       SupabaseService.instance = client;
@@ -200,7 +232,39 @@ class SupabaseService {
       SupabaseService.metrics.isConnected = false;
       SupabaseService.recordCircuitBreakerFailure();
       SupabaseService.connectionPromise = null;
-      console.error('Failed to connect to Supabase:', error);
+      
+      // Enhanced error logging for authentication issues
+      const diagnostics = SupabaseService.getDiagnostics();
+      const errorMessage = error.message || String(error);
+      const isAuthError = errorMessage.includes('401') || 
+                         errorMessage.includes('Unauthorized') || 
+                         error.code === 'PGRST301';
+      
+      if (isAuthError) {
+        console.error('❌ Supabase authentication failed:', {
+          error: errorMessage,
+          code: error.code,
+          status: error.status,
+          diagnostics: {
+            url: diagnostics.url,
+            keyConfigured: diagnostics.keyConfigured,
+            keyLength: diagnostics.keyLength,
+            keyPrefix: diagnostics.keyPrefix,
+          },
+          action: 'Verify SUPABASE_SERVICE_ROLE_KEY environment variable is set correctly in your deployment',
+        });
+      } else {
+        console.error('Failed to connect to Supabase:', {
+          error: errorMessage,
+          code: error.code,
+          status: error.status,
+          diagnostics: {
+            connectionState: diagnostics.connectionState,
+            circuitBreakerState: diagnostics.circuitBreakerState,
+          },
+        });
+      }
+      
       throw error;
     }
   }
@@ -505,18 +569,41 @@ class SupabaseService {
           // Check for query errors
           if (error) {
             const diagnostics = SupabaseService.getDiagnostics();
-            console.error('Supabase health check query error:', {
-              code: error.code,
-              message: error.message,
-              details: error.details,
-              hint: error.hint,
-              connectionState: diagnostics.connectionState,
-              circuitBreakerState: diagnostics.circuitBreakerState,
-              // Include diagnostics but not the key
-              keyConfigured: diagnostics.keyConfigured,
-              keyLength: diagnostics.keyLength,
-            });
-            throw new Error(`Health check failed: ${error.message} (${error.code})`);
+            const isAuthError = error.code === 'PGRST301' || 
+                               error.message?.includes('401') ||
+                               error.message?.includes('Unauthorized');
+            
+            if (isAuthError) {
+              console.error('❌ Supabase health check: Authentication failed (401)', {
+                code: error.code,
+                message: error.message,
+                diagnostics: {
+                  url: diagnostics.url,
+                  keyConfigured: diagnostics.keyConfigured,
+                  keyLength: diagnostics.keyLength,
+                  keyPrefix: diagnostics.keyPrefix,
+                  connectionState: diagnostics.connectionState,
+                },
+                action: 'Verify SUPABASE_SERVICE_ROLE_KEY is set correctly and has service_role permissions',
+              });
+              throw new Error(
+                `Supabase authentication failed: ${error.message} (${error.code || 'unknown'}). ` +
+                `Service role key configured: ${diagnostics.keyConfigured ? 'yes' : 'no'}. ` +
+                `Verify SUPABASE_SERVICE_ROLE_KEY environment variable.`
+              );
+            } else {
+              console.error('Supabase health check query error:', {
+                code: error.code,
+                message: error.message,
+                details: error.details,
+                hint: error.hint,
+                connectionState: diagnostics.connectionState,
+                circuitBreakerState: diagnostics.circuitBreakerState,
+                keyConfigured: diagnostics.keyConfigured,
+                keyLength: diagnostics.keyLength,
+              });
+              throw new Error(`Health check failed: ${error.message} (${error.code})`);
+            }
           }
           
           // Success - data can be empty array, that's fine
