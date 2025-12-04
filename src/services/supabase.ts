@@ -82,11 +82,54 @@ class SupabaseService {
       return SupabaseService.instance;
     }
 
+    // Start connection if not already started
     if (!SupabaseService.connectionPromise) {
-      SupabaseService.connectionPromise = SupabaseService.connect();
+      SupabaseService.connectionPromise = SupabaseService.connect().catch((error) => {
+        console.error('Failed to initialize Supabase connection:', error);
+        SupabaseService.connectionPromise = null;
+        throw error;
+      });
     }
 
+    // Return instance if available, otherwise null (connection in progress)
     return SupabaseService.instance;
+  }
+
+  /**
+   * Get instance, waiting for connection if needed
+   */
+  static async getInstanceAsync(): Promise<SupabaseClient | null> {
+    const supabaseUrl = process.env.SUPABASE_URL;
+    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    if (!supabaseUrl || !supabaseKey) {
+      return null;
+    }
+
+    if (SupabaseService.instance) {
+      return SupabaseService.instance;
+    }
+
+    // Wait for connection if in progress
+    if (SupabaseService.connectionPromise) {
+      try {
+        await SupabaseService.connectionPromise;
+        return SupabaseService.instance;
+      } catch (error) {
+        console.error('Connection promise failed:', error);
+        return null;
+      }
+    }
+
+    // Start new connection
+    try {
+      SupabaseService.connectionPromise = SupabaseService.connect();
+      await SupabaseService.connectionPromise;
+      return SupabaseService.instance;
+    } catch (error) {
+      console.error('Failed to establish Supabase connection:', error);
+      return null;
+    }
   }
 
   private static async connect(): Promise<SupabaseClient> {
@@ -273,24 +316,231 @@ class SupabaseService {
   }
 
   /**
-   * Check if Supabase is healthy
+   * Mask sensitive values for logging (shows only first/last few chars)
+   */
+  private static maskSensitiveValue(value: string | undefined, visibleChars: number = 4): string {
+    if (!value) return 'not set';
+    if (value.length <= visibleChars * 2) return '***';
+    return `${value.substring(0, visibleChars)}...${value.substring(value.length - visibleChars)}`;
+  }
+
+  /**
+   * Get diagnostic information about Supabase configuration (without exposing secrets)
+   */
+  static getDiagnostics(): {
+    configured: boolean;
+    url: string | null;
+    keyConfigured: boolean;
+    keyLength: number | null;
+    keyPrefix: string | null;
+    instanceExists: boolean;
+    connectionState: 'connected' | 'connecting' | 'failed' | 'not_started';
+    circuitBreakerState: 'closed' | 'open' | 'half-open';
+    metrics: {
+      connectionAttempts: number;
+      successfulConnections: number;
+      failedConnections: number;
+      queriesExecuted: number;
+      queriesFailed: number;
+      isConnected: boolean;
+    };
+  } {
+    const supabaseUrl = process.env.SUPABASE_URL;
+    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    return {
+      configured: !!(supabaseUrl && supabaseKey),
+      url: supabaseUrl || null,
+      keyConfigured: !!supabaseKey,
+      keyLength: supabaseKey ? supabaseKey.length : null,
+      keyPrefix: supabaseKey ? supabaseKey.substring(0, 8) : null, // First 8 chars are safe to log
+      instanceExists: !!SupabaseService.instance,
+      connectionState: SupabaseService.instance
+        ? 'connected'
+        : SupabaseService.connectionPromise
+        ? 'connecting'
+        : SupabaseService.metrics.failedConnections > 0
+        ? 'failed'
+        : 'not_started',
+      circuitBreakerState: SupabaseService.circuitBreaker.state,
+      metrics: {
+        connectionAttempts: SupabaseService.metrics.connectionAttempts,
+        successfulConnections: SupabaseService.metrics.successfulConnections,
+        failedConnections: SupabaseService.metrics.failedConnections,
+        queriesExecuted: SupabaseService.metrics.queriesExecuted,
+        queriesFailed: SupabaseService.metrics.queriesFailed,
+        isConnected: SupabaseService.metrics.isConnected,
+      },
+    };
+  }
+
+  /**
+   * Test connection with detailed diagnostics (without exposing secrets)
+   */
+  private static async testConnection(): Promise<{
+    success: boolean;
+    error?: string;
+    diagnostics: {
+      urlReachable: boolean;
+      authenticationValid: boolean;
+      tableAccessible: boolean;
+      errorCode?: string;
+      errorMessage?: string;
+    };
+  }> {
+    const supabaseUrl = process.env.SUPABASE_URL;
+    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    if (!supabaseUrl || !supabaseKey) {
+      return {
+        success: false,
+        error: 'Missing environment variables',
+        diagnostics: {
+          urlReachable: false,
+          authenticationValid: false,
+          tableAccessible: false,
+        },
+      };
+    }
+
+    try {
+      // Test 1: Check if URL is reachable
+      let urlReachable = false;
+      try {
+        const urlTest = await fetch(`${supabaseUrl}/rest/v1/`, {
+          method: 'HEAD',
+          headers: {
+            'apikey': supabaseKey,
+            'Authorization': `Bearer ${supabaseKey}`,
+          },
+          signal: AbortSignal.timeout(5000),
+        });
+        urlReachable = urlTest.status !== 0; // Any response means URL is reachable
+      } catch (urlError: any) {
+        urlReachable = false;
+      }
+
+      // Test 2: Test authentication and table access
+      const client = createClient(supabaseUrl, supabaseKey);
+      const { data, error } = await client.from('jobs').select('job_id').limit(1);
+
+      const authenticationValid = !error || error.code !== 'PGRST301'; // PGRST301 = connection error
+      const tableAccessible = !error || (error.code !== 'PGRST116' && error.code !== '42501'); // PGRST116 = table not found, 42501 = insufficient privilege
+
+      return {
+        success: !error,
+        error: error ? `${error.message} (${error.code})` : undefined,
+        diagnostics: {
+          urlReachable,
+          authenticationValid,
+          tableAccessible,
+          errorCode: error?.code,
+          errorMessage: error?.message,
+        },
+      };
+    } catch (error: any) {
+      return {
+        success: false,
+        error: error.message,
+        diagnostics: {
+          urlReachable: false,
+          authenticationValid: false,
+          tableAccessible: false,
+          errorCode: error.code,
+          errorMessage: error.message,
+        },
+      };
+    }
+  }
+
+  /**
+   * Check if Supabase is healthy with detailed diagnostics
    */
   static async isHealthy(): Promise<boolean> {
-    const client = SupabaseService.getInstance();
+    const supabaseUrl = process.env.SUPABASE_URL;
+    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    // Check if environment variables are set
+    if (!supabaseUrl || !supabaseKey) {
+      const diagnostics = SupabaseService.getDiagnostics();
+      console.warn('Supabase health check failed: Missing environment variables', {
+        configured: diagnostics.configured,
+        hasUrl: !!supabaseUrl,
+        hasKey: diagnostics.keyConfigured,
+        url: supabaseUrl || null,
+      });
+      return false;
+    }
+
+    // Get client, waiting for connection if needed
+    const client = await SupabaseService.getInstanceAsync();
     if (!client) {
+      const diagnostics = SupabaseService.getDiagnostics();
+      console.warn('Supabase health check failed: Client not available', {
+        connectionState: diagnostics.connectionState,
+        connectionAttempts: diagnostics.metrics.connectionAttempts,
+        failedConnections: diagnostics.metrics.failedConnections,
+        circuitBreakerState: diagnostics.circuitBreakerState,
+      });
+
+      // Run detailed connection test if client creation failed
+      if (diagnostics.metrics.failedConnections > 0) {
+        const testResult = await SupabaseService.testConnection();
+        console.error('Supabase connection test failed:', {
+          success: testResult.success,
+          diagnostics: testResult.diagnostics,
+          // Don't log the actual error message if it might contain sensitive info
+          error: testResult.error?.replace(/Bearer\s+[\w-]+/gi, 'Bearer ***'),
+        });
+      }
+
       return false;
     }
 
     try {
-      await SupabaseService.executeWithCircuitBreaker(
+      const result = await SupabaseService.executeWithCircuitBreaker(
         async () => {
-          const result = await client.from('jobs').select('job_id').limit(1);
-          return result;
+          const { data, error } = await client.from('jobs').select('job_id').limit(1);
+          
+          // Check for query errors
+          if (error) {
+            const diagnostics = SupabaseService.getDiagnostics();
+            console.error('Supabase health check query error:', {
+              code: error.code,
+              message: error.message,
+              details: error.details,
+              hint: error.hint,
+              connectionState: diagnostics.connectionState,
+              circuitBreakerState: diagnostics.circuitBreakerState,
+              // Include diagnostics but not the key
+              keyConfigured: diagnostics.keyConfigured,
+              keyLength: diagnostics.keyLength,
+            });
+            throw new Error(`Health check failed: ${error.message} (${error.code})`);
+          }
+          
+          // Success - data can be empty array, that's fine
+          return { data, error: null };
         },
         'health_check'
       );
+      
+      // If we got here, health check passed
       return true;
-    } catch {
+    } catch (error: any) {
+      // Log the actual error for debugging (sanitized)
+      const diagnostics = SupabaseService.getDiagnostics();
+      const sanitizedError = error.message?.replace(/Bearer\s+[\w-]+/gi, 'Bearer ***') || error.message;
+      
+      console.error('Supabase health check failed:', {
+        error: sanitizedError,
+        code: error.code,
+        connectionState: diagnostics.connectionState,
+        circuitBreakerState: diagnostics.circuitBreakerState,
+        failedConnections: diagnostics.metrics.failedConnections,
+        queriesFailed: diagnostics.metrics.queriesFailed,
+        stack: process.env.NODE_ENV === 'development' ? error.stack : undefined,
+      });
       return false;
     }
   }

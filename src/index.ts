@@ -255,16 +255,50 @@ if (missingVars.length > 0) {
 (async () => {
   try {
     const { SupabaseService } = await import('./services/supabase.js');
+    
+    // Log diagnostics before attempting connection (without exposing secrets)
+    const diagnostics = SupabaseService.getDiagnostics();
+    log.info('Initializing Supabase connection', {
+      configured: diagnostics.configured,
+      url: diagnostics.url,
+      keyConfigured: diagnostics.keyConfigured,
+      keyLength: diagnostics.keyLength,
+      keyPrefix: diagnostics.keyPrefix, // First 8 chars are safe
+    });
+
     const isHealthy = await SupabaseService.waitForHealthy(30000);
     if (isHealthy) {
       isReady = true;
-      log.info('Supabase client initialized successfully');
+      const finalDiagnostics = SupabaseService.getDiagnostics();
+      log.info('Supabase client initialized successfully', {
+        connectionState: finalDiagnostics.connectionState,
+        successfulConnections: finalDiagnostics.metrics.successfulConnections,
+      });
     } else {
-      log.critical('Failed to initialize Supabase client - timeout');
+      // Get detailed diagnostics on failure
+      const failureDiagnostics = SupabaseService.getDiagnostics();
+      log.critical('Failed to initialize Supabase client - timeout', {
+        connectionState: failureDiagnostics.connectionState,
+        connectionAttempts: failureDiagnostics.metrics.connectionAttempts,
+        failedConnections: failureDiagnostics.metrics.failedConnections,
+        circuitBreakerState: failureDiagnostics.circuitBreakerState,
+        url: failureDiagnostics.url,
+        keyConfigured: failureDiagnostics.keyConfigured,
+        keyLength: failureDiagnostics.keyLength,
+      });
       process.exit(1);
     }
   } catch (error: any) {
-    log.critical('Failed to initialize Supabase client', { error: error.message });
+    const { SupabaseService } = await import('./services/supabase.js');
+    const diagnostics = SupabaseService.getDiagnostics();
+    const sanitizedError = error.message?.replace(/Bearer\s+[\w-]+/gi, 'Bearer ***') || error.message;
+    
+    log.critical('Failed to initialize Supabase client', {
+      error: sanitizedError,
+      connectionState: diagnostics.connectionState,
+      failedConnections: diagnostics.metrics.failedConnections,
+      circuitBreakerState: diagnostics.circuitBreakerState,
+    });
     process.exit(1);
   }
 })();
@@ -905,6 +939,17 @@ app.post('/v1/ai/analyze', authenticateUser, async (req: AuthenticatedRequest, r
     ]);
 
     if (!isQueueAvailable) {
+      // Get diagnostics for error response (without exposing secrets)
+      const diagnostics = SupabaseService.getDiagnostics();
+      log.warning('Job queue unavailable - health check failed', {
+        connectionState: diagnostics.connectionState,
+        circuitBreakerState: diagnostics.circuitBreakerState,
+        failedConnections: diagnostics.metrics.failedConnections,
+        queriesFailed: diagnostics.metrics.queriesFailed,
+        url: diagnostics.url,
+        keyConfigured: diagnostics.keyConfigured,
+      }, requestId);
+
       const err: AppError = new Error('Job queue is temporarily unavailable');
       err.statusCode = 503;
       err.code = 'QUEUE_UNAVAILABLE';

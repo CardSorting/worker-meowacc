@@ -674,7 +674,19 @@ class SupabaseQueueService {
    * Check if queue service is healthy
    */
   async isHealthy(): Promise<boolean> {
-    return await SupabaseService.isHealthy();
+    try {
+      const isHealthy = await SupabaseService.isHealthy();
+      if (!isHealthy) {
+        console.warn('Queue service health check failed: Supabase is not healthy');
+      }
+      return isHealthy;
+    } catch (error: any) {
+      console.error('Queue service health check error:', {
+        error: error.message,
+        stack: process.env.NODE_ENV === 'development' ? error.stack : undefined,
+      });
+      return false;
+    }
   }
 
   /**
